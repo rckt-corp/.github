@@ -125,12 +125,11 @@ def scan(sha, token, workspace):
         timeout=600,
         env={"PATH": os.environ["PATH"], "HOME": str(workspace), "SONAR_TOKEN": token},
     )
-    job = {
-        key: value
-        for key, value in (
-            line.split("=", 1) for line in report.read_text().splitlines()
-        )
-    }["ceTaskId"]
+    job = next(
+        line.removeprefix("ceTaskId=")
+        for line in report.read_text().splitlines()
+        if line.startswith("ceTaskId=")
+    )
     for _ in range(100):
         task = api("ce/task", id=job)["task"]
         if task["status"] == "SUCCESS":
