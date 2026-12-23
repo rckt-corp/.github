@@ -63,6 +63,17 @@ def tool(name):
     return binary
 
 
+def protect_existing(hook_dir, native):
+    for name in HOOKS:
+        current = hook_dir / name
+        if not current.exists() and not current.is_symlink():
+            continue
+        if native and current.resolve() == Path(".git-hooks", name).resolve():
+            continue
+        if native or current.is_symlink() or b"lefthook" not in current.read_bytes().lower():
+            sys.exit(f"Preserving existing hook {current}. Chain it before installing.")
+
+
 def install():
     hook_dir = Path(git("rev-parse", "--git-path", "hooks")).resolve()
     common = Path(git("rev-parse", "--git-common-dir")).resolve()
@@ -70,13 +81,7 @@ def install():
         sys.exit("Custom hooks directory detected. Chain the quality commands there before installing.")
     hook_dir.mkdir(exist_ok=True)
     native = Path(".git-hooks/pre-push").exists()
-    for name in HOOKS:
-        current = hook_dir / name
-        if current.exists() or current.is_symlink():
-            if native and current.resolve() == Path(".git-hooks", name).resolve():
-                continue
-            if native or current.is_symlink() or b"lefthook" not in current.read_bytes().lower():
-                sys.exit(f"Preserving existing hook {current}. Chain it before installing.")
+    protect_existing(hook_dir, native)
     if native:
         for name in HOOKS:
             dest = hook_dir / name
@@ -150,11 +155,15 @@ def scan(stage):
             sys.exit("Git whitespace or conflict check failed. Inspect git diff --cached --check or git log --check.")
         subprocess.run([leaks, "git", "--redact", "--no-banner", *options], check=True)
         if not auth.returncode:
-            patch = subprocess.check_output(["git", *args, "-p", "-U0", "--no-ext-diff", "--no-textconv", "--"])
-            added = b"\n".join(line[1:] for line in patch.splitlines() if line.startswith(b"+"))
-            if added and subprocess.run([sonar, "analyze", "secrets", "--stdin"],
-                                        input=added, capture_output=True).returncode:
-                sys.exit("Sonar reported secrets or failed to scan. Review the changed files locally.")
+            scan_added(sonar, args)
+
+
+def scan_added(sonar, args):
+    patch = subprocess.check_output(["git", *args, "-p", "-U0", "--no-ext-diff", "--no-textconv", "--"])
+    added = b"\n".join(line[1:] for line in patch.splitlines() if line.startswith(b"+"))
+    if added and subprocess.run([sonar, "analyze", "secrets", "--stdin"],
+                                input=added, capture_output=True).returncode:
+        sys.exit("Sonar reported secrets or failed to scan. Review the changed files locally.")
 
 
 def main():

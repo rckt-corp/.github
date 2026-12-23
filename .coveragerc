@@ -1,0 +1,3 @@
+[run]
+relative_files = True
+include = quality/check.py,.rckt/quality.py
