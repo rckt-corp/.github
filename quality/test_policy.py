@@ -1,0 +1,115 @@
+"""Unit tests for the policy and launcher with no access to real credentials."""
+import io
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch, Mock
+
+import check
+
+
+class Policy(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.home = self.root / "bin"
+        self.bin_patch = patch.object(check, "BIN", self.home)
+        self.bin_patch.start()
+        self.addCleanup(self.bin_patch.stop)
+
+    def test_refs(self):
+        tip = "a" * 40
+        old = "b" * 40
+        zero = "0" * 40
+        with patch("sys.stdin", io.StringIO(f"x {tip} y {old}\nx {tip} y {zero}\nx {zero} y {old}\n")):
+            self.assertEqual(list(check.ranges()), [[old + ".." + tip], [tip, "--not", "--remotes=origin"]])
+        with patch("sys.stdin", io.StringIO("x invalid y tip")), self.assertRaises(SystemExit):
+            list(check.ranges())
+        with patch("sys.stdin", io.StringIO("")):
+            self.assertEqual(list(check.ranges()), [["HEAD", "--not", "--remotes"]])
+
+    def test_install(self):
+        with patch.object(check, "git", side_effect=[self.root / "hooks", self.root]), \
+                patch.object(check, "tool", return_value="lefthook"), patch("subprocess.run") as run:
+            with self.assertRaises(SystemExit):
+                check.install()
+            run.assert_called_once()
+        hook = self.root / "hooks/pre-push"
+        hook.write_text("user-owned")
+        with self.assertRaises(SystemExit):
+            check.protect_existing(hook.parent, False)
+        self.assertEqual(hook.read_text(), "user-owned")
+        with patch.object(check, "git", side_effect=[self.root, self.root]), self.assertRaises(SystemExit):
+            check.install()
+
+    def test_mise(self):
+        with patch("shutil.which", return_value=None), self.assertRaises(SystemExit):
+            check.tool("lefthook")
+        with patch("shutil.which", side_effect=lambda name: name == "mise"), \
+                patch("subprocess.run") as run, patch("subprocess.check_output", return_value="/bin/lefthook"):
+            self.assertEqual(check.tool("lefthook"), "/bin/lefthook")
+            self.assertTrue((self.home / "lefthook").is_symlink())
+            run.assert_called_once_with(["mise", "install", "lefthook@2.1.17"], check=True)
+
+    def test_sonar_download(self):
+        with patch("shutil.which", return_value=None), patch("platform.system", return_value="Linux"), \
+                patch("platform.machine", return_value="aarch64"), patch("urllib.request.urlopen") as fetch:
+            fetch.return_value.__enter__.return_value.read.return_value = b"fixture"
+            with self.assertRaises(SystemExit):
+                check.sonar_binary()
+            self.assertFalse((self.home / "sonar").exists())
+            digest = check.hashlib.sha256(b"fixture").hexdigest()
+            with patch.dict(check.DIGEST, {"linux-arm64": digest}):
+                self.assertEqual(Path(check.sonar_binary()).read_bytes(), b"fixture")
+                self.assertEqual(check.sonar_binary(), str(self.home / "sonar"))
+
+    def test_signed_in_and_offline(self):
+        ok = Mock(returncode=0)
+        offline = Mock(returncode=1, stdout=b"No saved connection", stderr=b"")
+        with patch.object(check, "sonar_binary", return_value="sonar"), \
+                patch.object(check, "tool", return_value="gitleaks"), patch.object(check, "wiring"), \
+                patch("subprocess.run") as run, patch("subprocess.check_output", return_value=b"-old\n+new"):
+            run.side_effect = [ok, ok, ok, ok]
+            check.scan("pre-commit")
+            self.assertEqual(run.call_args.kwargs["input"], b"new")
+            run.side_effect = [offline, ok, ok]
+            with patch.dict(os.environ, {"RCKT_REQUIRE_SONAR": "0"}), patch("sys.stdin", io.StringIO("")):
+                check.scan("pre-push")
+            self.assertEqual(run.call_args.args[0][0], "gitleaks")
+            run.side_effect = [offline]
+            with patch.dict(os.environ, {"RCKT_REQUIRE_SONAR": "1"}), self.assertRaises(SystemExit):
+                check.scan("pre-commit")
+            run.side_effect = [ok, ok, ok, Mock(returncode=51)]
+            with self.assertRaises(SystemExit):
+                check.scan("pre-commit")
+
+    def test_wiring_and_launcher(self):
+        with patch.object(sys, "argv", ["check", "verify"]):
+            check.main()
+            with patch.object(Path, "home", return_value=self.root), patch("urllib.request.urlopen") as fetch:
+                fetch.return_value.__enter__.return_value.read.return_value = b"tampered"
+                with self.assertRaises(SystemExit):
+                    runpy.run_path(".rckt/quality.py")
+                self.assertFalse((self.root / ".cache").exists())
+
+    def test_commands(self):
+        with patch.object(check, "tool"), patch.object(check, "sonar_binary"), \
+                patch.object(check, "install") as install, patch("subprocess.run"), \
+                patch.object(check, "scan") as scan:
+            for operation in ("install", "check", "pre-push"):
+                with patch.object(sys, "argv", ["check", operation]):
+                    check.main()
+            install.assert_called_once()
+            self.assertEqual(scan.call_count, 3)
+        with patch.object(sys, "argv", ["check"]), self.assertRaises(SystemExit):
+            check.main()
+        with patch("subprocess.check_output", return_value=b"test\n"):
+            self.assertEqual(check.git("status"), "test")
+
+    def test_bad_project(self):
+        with patch.object(Path, "read_text", return_value="invalid project"), self.assertRaises(SystemExit):
+            check.wiring()
