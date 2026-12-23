@@ -1,0 +1,106 @@
+name: Public release safeguards
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+permissions:
+  contents: read
+jobs:
+  runners:
+    name: Check runs-on allowlist
+    if: github.repository == 'rckt-corp/offtime-releases'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restrict runners and reusable jobs
+        run: |
+          python3 -I - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          class Unique(yaml.SafeLoader):
+              def construct_mapping(self, node, deep=False):
+                  values = super().construct_mapping(node, deep)
+                  if len(values) != len(node.value):
+                      raise ValueError("Duplicate keys or YAML merges are forbidden")
+                  return values
+
+          def check(name, job):
+              if "uses" in job:
+                  approved = {
+                      "uses": "rckt-corp/.github/.github/workflows/sonar-analysis.yml@5c35630325f1534105fd44fb5505a33800922782",
+                      "permissions": {"contents": "read", "actions": "read", "id-token": "write"},
+                      "with": {"include_readme": True},
+                      "secrets": {"project_token": "$" + "{{ secrets.SONAR_MAIN_TOKEN }}"},
+                  }
+                  if name != "sonar" or job != approved:
+                      raise ValueError("Unreviewed reusable workflow")
+              elif job.get("runs-on") != "ubuntu-24.04":
+                  raise ValueError("Only literal ubuntu-24.04 jobs are permitted")
+
+          for path in Path(".github/workflows").glob("*"):
+              if path.suffix.lower() not in {".yml", ".yaml"}:
+                  continue
+              if path.is_symlink():
+                  raise ValueError("Workflow symlink")
+              doc = yaml.load(path.read_bytes(), Loader=Unique)
+              for name, job in doc["jobs"].items():
+                  check(name, job)
+          PY
+  secrets:
+    name: Secret scan
+    if: github.repository == 'rckt-corp/offtime-releases'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan all outgoing commits with Gitleaks and TruffleHog
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$BASE" "$GITHUB_SHA"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o g.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  g.tar.gz" | sha256sum -c -
+          tar xzf g.tar.gz gitleaks
+          curl -fsSL --retry 3 -o t.tar.gz https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.1/trufflehog_3.100.1_linux_amd64.tar.gz
+          echo "b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69  t.tar.gz" | sha256sum -c -
+          tar xzf t.tar.gz trufflehog
+          printf '[extend]\nuseDefault = true\n' > config.toml
+          touch empty.ignore
+          ./gitleaks git --config config.toml --gitleaks-ignore-path "$RUNNER_TEMP/empty.ignore" \
+            --ignore-gitleaks-allow --redact --log-opts="$BASE..$GITHUB_SHA" "$GITHUB_WORKSPACE"
+          ./trufflehog git "file://$GITHUB_WORKSPACE" --since-commit "$BASE" --branch "$GITHUB_SHA" \
+            --results=verified --no-ignore-tag --no-update --fail --json > findings.json 2> scan.log
+          grep -q 'finished scanning' scan.log
+          test ! -s findings.json
+  semgrep:
+    name: Semgrep
+    if: github.repository == 'rckt-corp/offtime-releases'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan the full published tree with default rules
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 -m venv scan
+          scan/bin/python -I -m pip install --isolated semgrep==1.188.0
+          mkdir source
+          git -C "$GITHUB_WORKSPACE" checkout-index --all --prefix="$RUNNER_TEMP/source/"
+          cd source
+          find . -type l -delete
+          find . -name .semgrepignore -delete
+          ../scan/bin/semgrep scan --config p/default --metrics=off --disable-version-check \
+            --disable-nosem --no-git-ignore --severity ERROR --error --strict .
