@@ -1,0 +1,10 @@
+pre-commit:
+  commands:
+    rckt-quality:
+      run: python3 .rckt/quality.py pre-commit
+
+pre-push:
+  commands:
+    rckt-quality:
+      use_stdin: true
+      run: python3 .rckt/quality.py pre-push
