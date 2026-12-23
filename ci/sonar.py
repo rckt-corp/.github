@@ -14,13 +14,16 @@ import urllib.request
 URL = "http://127.0.0.1:19000"
 PROJECT = "public-check"
 GATE = "Changed code"
-password = "admin"
+# The fresh upstream container requires its default login as the initial
+# password. Change it to a fresh random value before analyzing source.
+INITIAL_LOGIN = "admin"
+password = INITIAL_LOGIN
 
 
 def api(route, *, post=False, **fields):
     data = urllib.parse.urlencode(fields)
     url = URL + "/api/" + route
-    auth = base64.b64encode(("admin:" + password).encode()).decode()
+    auth = base64.b64encode((INITIAL_LOGIN + ":" + password).encode()).decode()
     req = urllib.request.Request(
         url if post else url + "?" + data,
         data=data.encode() if post else None,
@@ -45,7 +48,7 @@ def setup():
     api(
         "users/change_password",
         post=True,
-        login="admin",
+        login=INITIAL_LOGIN,
         previousPassword=password,
         password=new,
     )
@@ -120,11 +123,14 @@ def scan(sha, token, workspace):
         ],
         check=True,
         timeout=600,
-        env=dict(PATH=os.environ["PATH"], HOME=str(workspace), SONAR_TOKEN=token),
+        env={"PATH": os.environ["PATH"], "HOME": str(workspace), "SONAR_TOKEN": token},
     )
-    job = dict(line.split("=", 1) for line in report.read_text().splitlines())[
-        "ceTaskId"
-    ]
+    job = {
+        key: value
+        for key, value in (
+            line.split("=", 1) for line in report.read_text().splitlines()
+        )
+    }["ceTaskId"]
     for _ in range(100):
         task = api("ce/task", id=job)["task"]
         if task["status"] == "SUCCESS":
