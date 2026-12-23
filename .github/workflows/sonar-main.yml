@@ -1,0 +1,15 @@
+name: SonarQube
+on:
+  push:
+    branches: [main]
+jobs:
+  sonar:
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: rckt-corp/.github/.github/workflows/sonar-analysis.yml@5c35630325f1534105fd44fb5505a33800922782
+    with:
+      include_readme: true
+    secrets:
+      project_token: ${{ secrets.SONAR_MAIN_TOKEN }}
