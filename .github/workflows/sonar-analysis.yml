@@ -1,0 +1,173 @@
+name: Analyze permanent SonarQube project
+on:
+  workflow_call:
+    secrets:
+      project_token:
+        required: false
+    inputs:
+      source_run:
+        type: string
+      optional:
+        type: boolean
+      release_version:
+        type: boolean
+      include_readme:
+        type: boolean
+      artifact1:
+        type: string
+      path1:
+        type: string
+        default: .
+      artifact2:
+        type: string
+      path2:
+        type: string
+        default: .
+      artifact3:
+        type: string
+      path3:
+        type: string
+        default: .
+      artifact4:
+        type: string
+      path4:
+        type: string
+        default: .
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+jobs:
+  analyze:
+    if: github.repository_owner_id == '166522482' && github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
+    runs-on: ${{ github.event.repository.private && 'muppita-arc-lite' || 'ubuntu-24.04' }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine scan scope from the full push
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+          INCLUDE_README: ${{ inputs.include_readme }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import os, re, subprocess
+          diff = subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z",
+                                 os.environ["BEFORE"], os.environ["GITHUB_SHA"], "--"], stdout=subprocess.PIPE)
+          # Unknown base, including the first push, must never suppress analysis.
+          def functional(path):
+              if path.lower() == b"readme.md":
+                  return os.environ["INCLUDE_README"] == "true"
+              return not re.fullmatch(rb"(?i)(?:docs/.*[.](?:md|rst|txt)|(?:changelog|contributing|code_of_conduct|security)[.]md|license(?:[.](?:md|txt))?)", path)
+          scan = diff.returncode != 0 or any(functional(p) for p in diff.stdout.split(b"\0") if p)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("scan=" + str(scan).lower(), file=out)
+          if not scan:
+              print("Documentation only or unchanged tree. Skipping SonarQube.")
+          PYTHON
+      - name: Restore coverage 1
+        if: steps.scope.outputs.scan == 'true' && inputs.artifact1 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: ${{ inputs.optional }}
+        with:
+          name: ${{ inputs.artifact1 }}
+          path: ${{ inputs.path1 }}
+          run-id: ${{ inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Restore coverage 2
+        if: steps.scope.outputs.scan == 'true' && inputs.artifact2 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: ${{ inputs.optional }}
+        with:
+          name: ${{ inputs.artifact2 }}
+          path: ${{ inputs.path2 }}
+          run-id: ${{ inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Restore coverage 3
+        if: steps.scope.outputs.scan == 'true' && inputs.artifact3 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: ${{ inputs.optional }}
+        with:
+          name: ${{ inputs.artifact3 }}
+          path: ${{ inputs.path3 }}
+          run-id: ${{ inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Restore coverage 4
+        if: steps.scope.outputs.scan == 'true' && inputs.artifact4 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: ${{ inputs.optional }}
+        with:
+          name: ${{ inputs.artifact4 }}
+          path: ${{ inputs.path4 }}
+          run-id: ${{ inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Install verified scanner
+        if: steps.scope.outputs.scan == 'true'
+        id: scanner
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=x64; sha=62a200079f5ed38682e59ce5fb507f75b7a3c8dd672cfaf647be15a2406422cd ;;
+            aarch64) arch=aarch64; sha=7f6e2d95375765edcf02f370185f5d5976da55b3f8f3ef594d46f207abefb9d8 ;;
+            *) echo "::error::Unsupported scanner platform"; exit 1 ;;
+          esac
+          version=8.5.0.16571
+          archive="sonar-scanner-cli-$version-linux-$arch.zip"
+          directory="$(mktemp -d "$RUNNER_TEMP/sonar-cli.XXXXXX")"
+          cd "$directory"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 --output "$archive" \
+            "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/$archive"
+          printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status
+          unzip -q "$archive"
+          printf 'path=%s\n' "$directory/sonar-scanner-$version-linux-$arch/bin/sonar-scanner" >> "$GITHUB_OUTPUT"
+      - name: Publish this commit and wait for its quality gate
+        if: steps.scope.outputs.scan == 'true'
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+          PROJECT_TOKEN: ${{ secrets.project_token }}
+          CA: ${{ vars.SONAR_CI_CA }}
+          SCANNER: ${{ steps.scanner.outputs.path }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SONAR_HOST_URL: https://sonarqube.rckt.tech
+          SONAR_SCANNER_JAVA_OPTS: -Xmx1024m
+        run: |
+          set -euo pipefail
+          key="rckt-corp_${GITHUB_REPOSITORY#*/}"
+          if [[ "$PRIVATE" == true ]]; then
+            printf '%s' "$CA" | base64 -d > "$RUNNER_TEMP/ca.pem"
+            broker() {
+              local jwt
+              jwt=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=rckt-sonar-ci" | jq -er .value) || return 1
+              echo "::add-mask::$jwt" >&2
+              curl -fsS --max-time 60 --cacert "$RUNNER_TEMP/ca.pem" \
+                -H "Authorization: Bearer $jwt" --data '{}' \
+                "https://sonar-ci.sonarqube.svc.cluster.local:8443/$1"
+            }
+            response=$(broker issue)
+            PROJECT_TOKEN=$(jq -er .token <<<"$response")
+            echo "::add-mask::$PROJECT_TOKEN"
+            key=$(jq -er .project <<<"$response")
+            trap 'broker revoke >/dev/null' EXIT
+          fi
+          export SONAR_TOKEN="${PROJECT_TOKEN:?Missing project token}"
+          unset PROJECT_TOKEN
+          if [[ ! -f sonar-project.properties ]]; then
+            cat > sonar-project.properties <<'PROPERTIES'
+          sonar.sources=.
+          sonar.exclusions=**/.git/**,**/node_modules/**,**/.venv/**,**/.terraform/**,**/.dart_tool/**,**/.build/**,**/DerivedData/**,**/dist/**,**/coverage/**,**/vendor/**,**/*.p12,**/*.cer,**/*.mobileprovision,**/*.provisionprofile,**/*.key,**/*.pem,**/*.p8,**/*.jks,**/*.keystore,**/certs/**,**/profiles/**,**/*.pfx,**/*.der,**/*.pkcs12,**/*.asc,**/*.gpg,**/*.kdbx,**/*.tfstate,**/.env*
+          PROPERTIES
+          fi
+          args=()
+          if [[ "$RELEASE_VERSION" == true ]]; then
+            version=$(git describe --tags --abbrev=0 --match 'v[0-9]*')
+            args+=("-Dsonar.projectVersion=${version#v}")
+          fi
+          printf '### [SonarQube findings and quality gate](%s/dashboard?id=%s)\nCommit %s\n' \
+            "$SONAR_HOST_URL" "$key" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN "$SCANNER" \
+            "-Dsonar.host.url=$SONAR_HOST_URL" "-Dsonar.projectKey=$key" \
+            "-Dsonar.scm.revision=$GITHUB_SHA" -Dsonar.qualitygate.wait=true \
+            -Dsonar.qualitygate.timeout=900 "${args[@]}"
