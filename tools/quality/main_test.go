@@ -18,45 +18,60 @@ func TestPushRefs(t *testing.T) {
 	}
 }
 
+type fixture struct {
+	failure string
+	inputs  []string
+}
+
+func (f *fixture) run(input []byte, name string, args ...string) ([]byte, error) {
+	op := name
+	if args[0] == "auth" {
+		op = "auth"
+	}
+	if name == "git" && strings.Contains(strings.Join(args, " "), " -p ") {
+		op = "patch"
+	}
+	if op == f.failure {
+		return nil, errors.New("fixture")
+	}
+	switch op {
+	case "auth":
+		if f.failure == "offline" {
+			return []byte("No saved connection"), errors.New("offline")
+		}
+	case "patch":
+		return []byte("-removed\n+added\n"), nil
+	case "sonar":
+		f.inputs = append(f.inputs, string(input))
+	}
+	return nil, nil
+}
+
 func TestChecks(t *testing.T) {
 	t.Setenv("RCKT_REQUIRE_SONAR", "0")
-	for _, failure := range []string{"", "git", "sonar", "gitleaks", "auth", "offline", "patch"} {
-		calls := 0
-		run := func(input []byte, name string, args ...string) ([]byte, error) {
-			err := errors.New("fixture")
-			if args[0] == "auth" {
-				if failure == "offline" {
-					return []byte("No saved connection"), err
-				}
-				if failure == "auth" {
-					return nil, err
-				}
-				return nil, nil
-			}
-			if name == "git" && strings.Contains(strings.Join(args, " "), " -p ") {
-				if failure == "patch" {
-					return nil, err
-				}
-				return []byte("-removed\n+added\n"), nil
-			}
-			if name == "sonar" {
-				calls++
-				if string(input) != "added\n" {
-					t.Fatal("wrong lines")
-				}
-			}
-			if failure == name {
-				return nil, err
-			}
-			return nil, nil
+	for _, failure := range []string{"git", "sonar", "gitleaks", "auth", "patch"} {
+		f := fixture{failure: failure}
+		if execute("check", "", f.run) == nil {
+			t.Fatalf("accepted failed %s", failure)
 		}
-		err := execute("check", "", run)
-		if (err == nil) != (failure == "" || failure == "offline") {
-			t.Fatal(failure, err)
-		}
-		if failure == "" && calls != 2 || failure == "offline" && calls != 0 {
-			t.Fatal(calls)
-		}
+	}
+}
+
+func TestScanModes(t *testing.T) {
+	t.Setenv("RCKT_REQUIRE_SONAR", "0")
+	f := fixture{}
+	if err := execute("check", "", f.run); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(f.inputs, "") != "added\nadded\n" {
+		t.Fatal(f.inputs)
+	}
+	f = fixture{failure: "offline"}
+	if err := execute("check", "", f.run); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.inputs) != 0 {
+		t.Fatal("signed-out scan sent input")
 	}
 }
 

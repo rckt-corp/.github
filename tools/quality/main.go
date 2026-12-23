@@ -12,6 +12,11 @@ import (
 	"strings"
 )
 
+const (
+	preCommit = "pre-commit"
+	prePush   = "pre-push"
+)
+
 type runner func(input []byte, name string, args ...string) ([]byte, error)
 
 func command(input []byte, name string, args ...string) ([]byte, error) {
@@ -32,7 +37,7 @@ func setup(run runner) error {
 	if _, err := run(nil, "sonar", "--version"); err != nil {
 		return errors.New("install SonarQube CLI and add sonar to PATH")
 	}
-	if _, err := run(nil, "lefthook", "install", "pre-commit", "pre-push"); err != nil {
+	if _, err := run(nil, "lefthook", "install", preCommit, prePush); err != nil {
 		return fmt.Errorf("install hooks: %w", err)
 	}
 	return nil
@@ -101,16 +106,16 @@ func inspect(refs string, signedIn bool, run runner) error {
 
 func selected(action, stdin string) ([]string, error) {
 	var sets []string
-	if action == "pre-commit" || action == "check" {
+	if action == preCommit || action == "check" {
 		sets = append(sets, "")
 	}
-	if action == "pre-push" || action == "check" {
+	if action == prePush || action == "check" {
 		ranges, err := outgoing(stdin)
 		if err != nil {
 			return nil, err
 		}
 		sets = append(sets, ranges...)
-	} else if action != "pre-commit" {
+	} else if action != preCommit {
 		return nil, errors.New("expected install, check, pre-commit or pre-push")
 	}
 	return sets, nil
@@ -145,7 +150,7 @@ func main() {
 		os.Exit(2)
 	}
 	var input []byte
-	if os.Args[1] == "pre-push" {
+	if os.Args[1] == prePush {
 		var err error
 		input, err = io.ReadAll(os.Stdin)
 		if err != nil {
