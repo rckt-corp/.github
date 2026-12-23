@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: rckt-corp/.github
-          ref: 01e94dd42c5e885f4c08f9754c76fa54a91a46f6
+          ref: 7c2eb8d3697aa40c0b66911b810a8e5cc91e2f46
           persist-credentials: false
           path: trusted
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
