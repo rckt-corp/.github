@@ -63,15 +63,17 @@ def tool(name):
     return binary
 
 
-def protect_existing(hook_dir, native):
-    for name in HOOKS:
+def legacy_links(hook_dir, names):
+    links = {}
+    for name in names:
         current = hook_dir / name
-        if not current.exists() and not current.is_symlink():
-            continue
-        if native and current.resolve() == Path(".git-hooks", name).resolve():
-            continue
-        if native or current.is_symlink() or b"lefthook" not in current.read_bytes().lower():
+        if current.is_symlink():
+            if current.resolve() != Path(".git-hooks", name).resolve():
+                sys.exit(f"Preserving custom hook link {current}.")
+            links[current] = os.readlink(current)
+        elif current.exists() and b"lefthook" not in current.read_bytes().lower():
             sys.exit(f"Preserving existing hook {current}. Chain it before installing.")
+    return links
 
 
 def install():
@@ -80,18 +82,21 @@ def install():
     if hook_dir != common / "hooks":
         sys.exit("Custom hooks directory detected. Chain the quality commands there before installing.")
     hook_dir.mkdir(exist_ok=True)
-    native = Path(".git-hooks/pre-push").exists()
-    protect_existing(hook_dir, native)
-    if native:
-        for name in HOOKS:
-            dest = hook_dir / name
-            if not dest.is_symlink():
-                dest.symlink_to(Path(".git-hooks", name).resolve())
-    else:
-        subprocess.run([tool("lefthook"), "install", *HOOKS], check=True)
-    for name in HOOKS:
-        if not os.access(hook_dir / name, os.X_OK):
-            sys.exit(f"{name} is not executable")
+    names = list(HOOKS)
+    if re.search(r"^commit-msg:", Path("lefthook.yml").read_text(), re.M):
+        names.append("commit-msg")
+    links = legacy_links(hook_dir, names)
+    try:
+        for link in links:
+            link.unlink()
+        subprocess.run([tool("lefthook"), "install", *names], check=True)
+        for name in names:
+            if not os.access(hook_dir / name, os.X_OK):
+                sys.exit(f"{name} is not executable")
+    finally:
+        for link, target in links.items():
+            if not os.path.lexists(link):
+                link.symlink_to(target)
 
 
 def wiring(snapshot=None):

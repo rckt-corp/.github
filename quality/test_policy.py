@@ -1,4 +1,5 @@
 """Unit tests for the policy and launcher with no access to real credentials."""
+import contextlib
 import io
 import os
 from pathlib import Path
@@ -41,10 +42,28 @@ class Policy(unittest.TestCase):
         hook = self.root / "hooks/pre-push"
         hook.write_text("user-owned")
         with self.assertRaises(SystemExit):
-            check.protect_existing(hook.parent, False)
+            check.legacy_links(hook.parent, check.HOOKS)
         self.assertEqual(hook.read_text(), "user-owned")
         with patch.object(check, "git", side_effect=[self.root, self.root]), self.assertRaises(SystemExit):
             check.install()
+
+    def test_migrate_links(self):
+        folder = self.root / "hooks"
+        folder.mkdir()
+        with contextlib.chdir(self.root):
+            Path("lefthook.yml").write_text("commit-msg:\n")
+            hook = folder / "commit-msg"
+            hook.symlink_to(self.root / "custom")
+            with self.assertRaises(SystemExit):
+                check.legacy_links(folder, ["commit-msg"])
+            hook.unlink()
+            hook.symlink_to(self.root / ".git-hooks/commit-msg")
+            with patch.object(check, "git", side_effect=[folder, self.root]), \
+                    patch.object(check, "tool", return_value="lefthook"), \
+                    patch("subprocess.run", side_effect=OSError) as run, self.assertRaises(OSError):
+                check.install()
+            run.assert_called_once_with(["lefthook", "install", *check.HOOKS, "commit-msg"], check=True)
+            self.assertTrue(hook.is_symlink())
 
     def test_mise(self):
         with patch("shutil.which", return_value=None), self.assertRaises(SystemExit):
