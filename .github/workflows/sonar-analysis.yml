@@ -257,7 +257,7 @@ jobs:
               if (isinstance(c, dict) and c.get("status") == "ERROR" and
                   isinstance(c.get("metric"), str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", c["metric"], re.ASCII) and
                   isinstance(c.get("actual"), str) and re.fullmatch(r"-?[0-9]{1,12}(?:[.][0-9]{1,8})?", c["actual"], re.ASCII)):
-                  print("Sonar gate:", c["metric"], c["actual"])
+                  print("Sonar gate:", c["metric"], c["actual"], "ERROR")
           for f in data.get("findings", [])[:20]:
               if not isinstance(f, dict):
                   continue

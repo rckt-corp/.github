@@ -123,7 +123,7 @@ class WorkflowDiagnostics(unittest.TestCase):
     def test_reports_sanitized_findings_and_preserves_failure(self):
         result = self.run_step()
         self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn("Sonar gate: new_bugs 2", result.stdout)
+        self.assertIn("Sonar gate: new_bugs 2 ERROR", result.stdout)
         self.assertIn("Sonar finding: go:S1234 src/main.go:9", result.stdout)
         self.assertNotIn("::error::", result.stdout)
 
