@@ -164,8 +164,13 @@ def scan(stage):
 
 
 def scan_added(sonar, args):
-    patch = subprocess.check_output(["git", *args, "-p", "-U0", "--no-ext-diff", "--no-textconv", "--"])
-    added = b"\n".join(line[1:] for line in patch.splitlines() if line.startswith(b"+"))
+    # A distinct marker excludes +++ filename headers without dropping real
+    # source lines beginning with ++. Git log also prefixes its short diff.
+    patch = subprocess.check_output([
+        "git", *args, "-p", "-U0", "--no-color", "--output-indicator-new=>",
+        "--no-ext-diff", "--no-textconv", "--",
+    ])
+    added = b"\n".join(line[1:] for line in patch.splitlines() if line.startswith(b">"))
     if added and subprocess.run([sonar, "analyze", "secrets", "--stdin"],
                                 input=added, capture_output=True).returncode:
         sys.exit("Sonar reported secrets or failed to scan. Review the changed files locally.")

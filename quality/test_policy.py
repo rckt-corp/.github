@@ -91,10 +91,10 @@ class Policy(unittest.TestCase):
         offline = Mock(returncode=1, stdout=b"No saved connection", stderr=b"")
         with patch.object(check, "sonar_binary", return_value="sonar"), \
                 patch.object(check, "tool", return_value="gitleaks"), patch.object(check, "wiring"), \
-                patch("subprocess.run") as run, patch("subprocess.check_output", return_value=b"-old\n+new"):
+                patch("subprocess.run") as run, patch("subprocess.check_output", return_value=b"+++ b/file\n-old\n>new\n>++counter"):
             run.side_effect = [ok, ok, ok, ok]
             check.scan("pre-commit")
-            self.assertEqual(run.call_args.kwargs["input"], b"new")
+            self.assertEqual(run.call_args.kwargs["input"], b"new\n++counter")
             run.side_effect = [offline, ok, ok]
             with patch.dict(os.environ, {"RCKT_REQUIRE_SONAR": "0"}), patch("sys.stdin", io.StringIO("")):
                 check.scan("pre-push")
