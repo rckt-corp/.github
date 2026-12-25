@@ -125,8 +125,9 @@ def wiring(snapshot=None):
             sys.exit(f"Missing {name} quality gate")
 
 
-def ranges():
-    lines = [line for line in sys.stdin.read().splitlines() if line.strip()] if not sys.stdin.isatty() else []
+def ranges(hook=True):
+    # Only the pre-push hook gets refs on stdin. Reading it elsewhere can block forever.
+    lines = [line for line in sys.stdin.read().splitlines() if line.strip()] if hook and not sys.stdin.isatty() else []
     if not lines:
         yield ["HEAD", "--not", "--remotes"]
     for line in lines:
@@ -137,7 +138,7 @@ def ranges():
             yield [f"{old}..{tip}"] if int(old, 16) else [tip, "--not", "--remotes=origin"]
 
 
-def scan(stage):
+def scan(stage, hook=True):
     sonar = sonar_binary()
     leaks = tool("gitleaks")
     auth = subprocess.run([sonar, "auth", "status"], capture_output=True)
@@ -145,7 +146,7 @@ def scan(stage):
         if b"No saved connection" not in auth.stdout + auth.stderr or os.getenv("RCKT_REQUIRE_SONAR") == "1":
             sys.exit("Sonar authentication failed. Run sonar auth login -s https://sonarqube.rckt.tech")
         print("No Sonar login. Running mandatory offline checks only.", file=sys.stderr)
-    for refs in ([[]] if stage == "pre-commit" else ranges()):
+    for refs in ([[]] if stage == "pre-commit" else ranges(hook)):
         if refs:
             wiring(refs[0].split("..")[-1])
             args = ["log", "--format=", "--diff-merges=first-parent", *refs]
@@ -189,7 +190,7 @@ def main():
         scan(operation)
     elif operation == "check":
         scan("pre-commit")
-        scan("pre-push")
+        scan("pre-push", hook=False)
     elif operation == "verify":
         print("SonarQube instructions, project mapping and hook commands verified.")
     else:

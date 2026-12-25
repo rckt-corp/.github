@@ -32,6 +32,11 @@ class Policy(unittest.TestCase):
             list(check.ranges())
         with patch("sys.stdin", io.StringIO("")):
             self.assertEqual(list(check.ranges()), [["HEAD", "--not", "--remotes"]])
+        # A manual check has no push refs. Never read stdin: an agent shell
+        # leaves a non-TTY stdin open, and read() would block forever.
+        blocked = Mock(isatty=Mock(return_value=False), read=Mock(side_effect=AssertionError("read stdin")))
+        with patch("sys.stdin", blocked):
+            self.assertEqual(list(check.ranges(hook=False)), [["HEAD", "--not", "--remotes"]])
 
     def test_install(self):
         with patch.object(check, "git", side_effect=[self.root / "hooks", self.root]), \
