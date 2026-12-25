@@ -78,7 +78,7 @@ class Policy(unittest.TestCase):
                 patch("subprocess.run") as run, patch("subprocess.check_output", return_value="/bin/lefthook"):
             self.assertEqual(check.tool("lefthook"), "/bin/lefthook")
             self.assertTrue((self.home / "lefthook").is_symlink())
-            run.assert_called_once_with(["mise", "install", "lefthook@2.1.17"], check=True)
+            run.assert_called_once_with(["mise", "install", "lefthook@2.3.2"], check=True)
 
     def test_sonar_download(self):
         with patch("shutil.which", return_value=None), patch("platform.system", return_value="Linux"), \
