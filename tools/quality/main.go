@@ -26,7 +26,7 @@ func command(input []byte, name string, args ...string) ([]byte, error) {
 }
 
 func setup(run runner) error {
-	for _, spec := range []string{"lefthook@2.1.17", "gitleaks@8.30.1"} {
+	for _, spec := range []string{"lefthook@2.3.2", "gitleaks@8.30.1"} {
 		name, _, _ := strings.Cut(spec, "@")
 		if _, err := run(nil, name, "version"); err != nil {
 			if _, err = run(nil, "mise", "use", "--global", spec); err != nil {

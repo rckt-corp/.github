@@ -10,7 +10,7 @@ import sys
 import tempfile
 import urllib.request
 
-TOOLS = {"lefthook": "2.1.17", "gitleaks": "8.30.1"}
+TOOLS = {"lefthook": "2.3.2", "gitleaks": "8.30.1"}
 VERSION = "1.15.0.19232"
 DIGEST = {
     "macos-arm64": "3cf43359725533fa4691f3af853db96206348253b1db488f03bdc2e7a7da4fa2",
