@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -128,6 +129,45 @@ class Policy(unittest.TestCase):
             check.main()
         with patch("subprocess.check_output", return_value=b"test\n"):
             self.assertEqual(check.git("status"), "test")
+
+    def _repo(self):
+        def run_git(*args):
+            subprocess.run(["git", *args], check=True, capture_output=True)
+        run_git("init", "-q")
+        run_git("config", "user.email", "test@example.com")
+        run_git("config", "user.name", "test")
+        run_git("config", "commit.gpgsign", "false")
+        Path(".rckt").mkdir()
+        Path(".rckt/project").write_text("acme_app\n")
+        Path(".rckt/quality.py").write_text("")
+        Path("AGENTS.md").write_text("sonar qg status -p acme_app\nsonar list issues -p acme_app\n")
+        Path("lefthook.yml").write_text("".join(
+            f"{name}:\n  commands:\n    q:\n      run: python3 .rckt/quality.py {name}\n" for name in check.HOOKS))
+        run_git("add", ".")
+        run_git("commit", "-qm", "base")
+        return run_git
+
+    def test_wiring_reads_project_properties_from_the_snapshot(self):
+        with contextlib.chdir(self.root):
+            run_git = self._repo()
+            # Staged, not committed: HEAD has no properties file, so the HEAD check passes,
+            # and the index check reads the staged file and accepts the matching key.
+            Path("sonar-project.properties").write_text("sonar.projectKey=acme_app\n")
+            run_git("add", "sonar-project.properties")
+            check.wiring("HEAD")
+            check.wiring("")
+            # A staged file naming another project is rejected from the index, not from HEAD.
+            Path("sonar-project.properties").write_text("sonar.projectKey=other\n")
+            run_git("add", "sonar-project.properties")
+            check.wiring("HEAD")
+            with self.assertRaises(SystemExit) as raised:
+                check.wiring("")
+            self.assertEqual(raised.exception.code, "SonarQube project key mismatch")
+            # Once committed, HEAD rejects it too.
+            run_git("commit", "-qm", "props")
+            with self.assertRaises(SystemExit) as raised:
+                check.wiring("HEAD")
+            self.assertEqual(raised.exception.code, "SonarQube project key mismatch")
 
     def test_bad_project(self):
         with patch.object(Path, "read_text", return_value="invalid project"), self.assertRaises(SystemExit):
