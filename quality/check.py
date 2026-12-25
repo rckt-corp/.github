@@ -99,18 +99,23 @@ def install():
                 link.symlink_to(target)
 
 
+def snapshot_read(snapshot, name):
+    if snapshot is None:
+        return Path(name).read_text()
+    return subprocess.check_output(["git", "show", f"{snapshot}:{name}"]).decode()
+
+
+def snapshot_exists(snapshot, name):
+    # Look in the snapshot being checked: a file staged but not yet committed is not in HEAD.
+    if snapshot is None:
+        return Path(name).exists()
+    return subprocess.run(["git", "cat-file", "-e", f"{snapshot}:{name}"],
+                          capture_output=True).returncode == 0
+
+
 def wiring(snapshot=None):
     def read(name):
-        if snapshot is None:
-            return Path(name).read_text()
-        return subprocess.check_output(["git", "show", f"{snapshot}:{name}"]).decode()
-
-    def exists(name):
-        # Look in the snapshot being checked: a file staged but not yet committed is not in HEAD.
-        if snapshot is None:
-            return Path(name).exists()
-        return subprocess.run(["git", "cat-file", "-e", f"{snapshot}:{name}"],
-                              capture_output=True).returncode == 0
+        return snapshot_read(snapshot, name)
 
     docs = read("AGENTS.md")
     key = read(".rckt/project").strip()
@@ -121,7 +126,7 @@ def wiring(snapshot=None):
         if command + key not in docs:
             sys.exit("Restore SonarQube instructions in AGENTS.md")
     props = "sonar-project.properties"
-    if exists(props):
+    if snapshot_exists(snapshot, props):
         keys = re.findall(r"^sonar\.projectKey\s*=\s*(\S+)", read(props), re.M)
         if keys and keys != [key]:
             sys.exit("SonarQube project key mismatch")
