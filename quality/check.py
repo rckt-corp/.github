@@ -105,6 +105,13 @@ def wiring(snapshot=None):
             return Path(name).read_text()
         return subprocess.check_output(["git", "show", f"{snapshot}:{name}"]).decode()
 
+    def exists(name):
+        # Look in the snapshot being checked: a file staged but not yet committed is not in HEAD.
+        if snapshot is None:
+            return Path(name).exists()
+        return subprocess.run(["git", "cat-file", "-e", f"{snapshot}:{name}"],
+                              capture_output=True).returncode == 0
+
     docs = read("AGENTS.md")
     key = read(".rckt/project").strip()
     read(".rckt/quality.py")
@@ -113,9 +120,9 @@ def wiring(snapshot=None):
     for command in ("sonar qg status -p ", "sonar list issues -p "):
         if command + key not in docs:
             sys.exit("Restore SonarQube instructions in AGENTS.md")
-    props = Path("sonar-project.properties")
-    if props.exists():
-        keys = re.findall(r"^sonar\.projectKey\s*=\s*(\S+)", read(str(props)), re.M)
+    props = "sonar-project.properties"
+    if exists(props):
+        keys = re.findall(r"^sonar\.projectKey\s*=\s*(\S+)", read(props), re.M)
         if keys and keys != [key]:
             sys.exit("SonarQube project key mismatch")
     config = read("lefthook.yml")
