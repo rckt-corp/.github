@@ -94,7 +94,9 @@ older commit, doesn't count.
 Order matters for re-runs. The check runs on `labeled`, `unlabeled` and new
 pushes, but not on reviews. Approve the head first, then apply the label, and
 the `labeled` run passes. If the label is already on, re-run the failed check
-after approving. A re-run reads the PR's current head and reviews.
+after approving. A re-run judges the commit the check is reported on (the
+event's head SHA) and fails closed if the PR's head has moved since; the newer
+commit gets its own run.
 
 A merge group passes while main is red only if every PR it contains is validly
 exempt, each against its own head (the `headRefOid` in its merge queue entry,

@@ -16,7 +16,7 @@ HEAD = "b" * 40
 TIP = "e" * 40
 OLD = "f" * 40
 REPO = {"private": True}
-PULL = {"repository": REPO, "pull_request": {"number": 7, "base": {"ref": "main"}}}
+PULL = {"repository": REPO, "pull_request": {"number": 7, "base": {"ref": "main"}, "head": {"sha": TIP}}}
 
 
 def green(**changes):
@@ -138,7 +138,7 @@ class Gate(unittest.TestCase):
 
     def test_unsupported_contexts_fail(self):
         self.assertFalse(run(green(), event={**PULL, "repository": {"private": False}})[0])
-        other = {"repository": REPO, "pull_request": {"number": 7, "base": {"ref": "release"}}}
+        other = {"repository": REPO, "pull_request": {"number": 7, "base": {"ref": "release"}, "head": {"sha": TIP}}}
         self.assertFalse(run(green(), event=other)[0])
         self.assertFalse(run(green(), event=PULL, name="push")[0])
         bad_queue = {"repository": REPO, "merge_group": {"head_ref": "refs/heads/main", "head_sha": HEAD,
@@ -162,6 +162,22 @@ class Exemption(unittest.TestCase):
                                    reviews=[reviewed("lead")])[0])
         self.assertTrue(self.check([labelled("boss")], {"boss": "admin"},
                                    reviews=[reviewed(mh.REMY, kind="Bot")])[0])
+
+    def test_event_head_behind_live_head_fails_closed(self):
+        # The check is reported on the event's commit; a newer live head (even an
+        # approved one) must not exempt it.
+        passed, lines = self.check([labelled("boss")], {"boss": "admin"}, pull=(OLD, "author"))
+        self.assertFalse(passed)
+        self.assertIn("failed closed", lines[0])
+        self.assertIn(f"head moved from {TIP} to {OLD}", lines[0])
+
+    def test_pull_request_event_without_head_sha_fails_closed(self):
+        github = FakeGitHub(labels={7: (mh.LABEL,)}, events={7: [labelled("boss")]}, roles={"boss": "admin"},
+                            reviews={7: [reviewed("boss")]})
+        event = {"repository": REPO, "pull_request": {"number": 7, "base": {"ref": "main"}}}
+        passed, lines = run(green(status="ERROR"), github, event=event)
+        self.assertFalse(passed)
+        self.assertIn("no valid head sha", lines[0])
 
     def test_label_without_approval_fails(self):
         passed, lines = self.check([labelled("boss")], {"boss": "admin"}, reviews=[])
