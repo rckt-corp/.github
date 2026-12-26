@@ -20,6 +20,7 @@ jobs:
           source "$RUNNER_TEMP/coverage/bin/activate"
           python -m pip install coverage==7.10.7
           coverage run -m unittest discover -s quality -p test_policy.py
+          coverage run -a -m unittest discover -s sonar -p test_main_health.py
           coverage report --fail-under=80
           coverage xml
       - name: Test the Go hook client and measure coverage
