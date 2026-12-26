@@ -13,6 +13,8 @@ import main_health as mh
 
 MAIN = "a" * 40
 HEAD = "b" * 40
+TIP = "e" * 40
+OLD = "f" * 40
 REPO = {"private": True}
 PULL = {"repository": REPO, "pull_request": {"number": 7, "base": {"ref": "main"}}}
 
@@ -29,16 +31,24 @@ def labelled(login, kind="User", event="labeled", ident=1, name=mh.LABEL):
             "actor": {"login": login, "type": kind}, "label": {"name": name}}
 
 
+def reviewed(login, state="APPROVED", commit=TIP, ident=1, kind="User"):
+    return {"id": ident, "state": state, "commit_id": commit, "submitted_at": f"2026-12-26T11:00:{ident:02d}Z",
+            "user": {"login": login, "type": kind}}
+
+
 class FakeGitHub:
     repository = "rckt-corp/app"
 
-    def __init__(self, ancestors=(MAIN,), labels=None, events=None, roles=None, queue=None, broken=False):
+    def __init__(self, ancestors=(MAIN,), labels=None, events=None, roles=None, queue=None, broken=False,
+                 pulls=None, reviews=None):
         self.ancestors = set(ancestors)
         self.label_map = labels or {}
         self.event_map = events or {}
         self.roles = roles or {}
         self.entries = queue or []
         self.broken = broken
+        self.pull_map = pulls or {}
+        self.review_map = reviews or {}
 
     def reachable(self, revision):
         if self.broken:
@@ -53,6 +63,12 @@ class FakeGitHub:
 
     def role(self, login):
         return self.roles.get(login, "write")
+
+    def pull(self, number):
+        return self.pull_map.get(number, (TIP, "author"))
+
+    def reviews(self, number):
+        return list(self.review_map.get(number, ()))
 
     def queue(self):
         return self.entries
@@ -88,7 +104,7 @@ class Gate(unittest.TestCase):
         self.assertEqual(lines[0], (
             f"main quality gate is ERROR since {MAIN} (https://sonarqube.rckt.tech/dashboard?id=rckt-corp_app)."
             " Tracking: https://linear.app/rckt/issue/RCK-1."
-            " Fix PRs need the sonar-main-fix label applied by a maintainer."))
+            " Fix PRs need a maintainer to apply the sonar-main-fix label and approve the PR's current head."))
         _, lines = run(green(status="NONE", revision=""))
         self.assertNotIn("Tracking", lines[0])
         self.assertIn("since no analysed revision", lines[0])
@@ -131,9 +147,61 @@ class Gate(unittest.TestCase):
 
 
 class Exemption(unittest.TestCase):
-    def check(self, events, roles=None, labels=(mh.LABEL,)):
-        github = FakeGitHub(labels={7: labels}, events={7: events}, roles=roles or {})
+    def check(self, events, roles=None, labels=(mh.LABEL,), reviews=None, pull=(TIP, "author")):
+        reviews = [reviewed("boss")] if reviews is None else reviews
+        github = FakeGitHub(labels={7: labels}, events={7: events}, roles=roles or {},
+                            pulls={7: pull}, reviews={7: reviews})
         return run(green(status="ERROR"), github)
+
+    def test_label_and_head_approval_passes(self):
+        passed, lines = self.check([labelled("boss")], {"boss": "maintain"})
+        self.assertTrue(passed)
+        self.assertIn("maintainer approval of the head", lines[1])
+        # The approver need not be the labeller; Remy may approve.
+        self.assertTrue(self.check([labelled("boss")], {"boss": "admin", "lead": "admin"},
+                                   reviews=[reviewed("lead")])[0])
+        self.assertTrue(self.check([labelled("boss")], {"boss": "admin"},
+                                   reviews=[reviewed(mh.REMY, kind="Bot")])[0])
+
+    def test_label_without_approval_fails(self):
+        passed, lines = self.check([labelled("boss")], {"boss": "admin"}, reviews=[])
+        self.assertFalse(passed)
+        self.assertIn(f"#7 has no maintainer approval of its head {TIP}", lines[-1])
+        commented = [reviewed("boss", state="COMMENTED")]
+        self.assertFalse(self.check([labelled("boss")], {"boss": "admin"}, reviews=commented)[0])
+
+    def test_approval_of_older_commit_fails(self):
+        passed, lines = self.check([labelled("boss")], {"boss": "admin"}, reviews=[reviewed("boss", commit=OLD)])
+        self.assertFalse(passed)
+        self.assertIn("no maintainer approval of its head", lines[-1])
+
+    def test_approval_by_author_fails(self):
+        passed, lines = self.check([labelled("boss")], {"boss": "admin", "author": "admin"},
+                                   reviews=[reviewed("author")])
+        self.assertFalse(passed)
+        self.assertIn("author (the author)", lines[-1])
+
+    def test_approval_by_non_maintainer_fails(self):
+        for role in ("write", "triage", "read", None):
+            passed, lines = self.check([labelled("boss")], {"boss": "admin", "dev": role},
+                                       reviews=[reviewed("dev")])
+            self.assertFalse(passed, role)
+            self.assertIn(f"dev (role {role or 'none'})", lines[-1])
+        self.assertFalse(self.check([labelled("boss")], {"boss": "admin"},
+                                    reviews=[reviewed(mh.REMY, kind="User")])[0])
+
+    def test_approval_later_withdrawn_fails(self):
+        for state in ("DISMISSED", "CHANGES_REQUESTED"):
+            reviews = [reviewed("boss", ident=1), reviewed("boss", state=state, ident=2)]
+            self.assertFalse(self.check([labelled("boss")], {"boss": "admin"}, reviews=list(reversed(reviews)))[0])
+        # A dismissed approval is itself reported with state DISMISSED.
+        self.assertFalse(self.check([labelled("boss")], {"boss": "admin"},
+                                    reviews=[reviewed("boss", state="DISMISSED")])[0])
+        # A later comment does not withdraw an approval; a later approval of the head restores it.
+        later = [reviewed("boss", ident=1), reviewed("boss", state="COMMENTED", commit=OLD, ident=2)]
+        self.assertTrue(self.check([labelled("boss")], {"boss": "admin"}, reviews=later)[0])
+        again = [reviewed("boss", state="CHANGES_REQUESTED", ident=1), reviewed("boss", ident=2)]
+        self.assertTrue(self.check([labelled("boss")], {"boss": "admin"}, reviews=again)[0])
 
     def test_maintainer_label_passes_while_red(self):
         for role in ("admin", "maintain"):
@@ -146,11 +214,13 @@ class Exemption(unittest.TestCase):
             passed, lines = self.check([labelled("author")], {"author": role})
             self.assertFalse(passed, role)
             self.assertIn("last applied by author", lines[-1])
+        self.assertFalse(self.check([{"id": 1, "event": "labeled", "label": {"name": mh.LABEL},
+                                      "actor": {"login": ""}}])[0])
 
     def test_remy_label_passes(self):
-        self.assertTrue(self.check([labelled(mh.REMY, "Bot")])[0])
+        self.assertTrue(self.check([labelled(mh.REMY, "Bot")], {"boss": "admin"})[0])
         # Only the app itself counts, never a user with a look-alike login.
-        self.assertFalse(self.check([labelled(mh.REMY, "User")])[0])
+        self.assertFalse(self.check([labelled(mh.REMY, "User")], {"boss": "admin"})[0])
 
     def test_readded_by_author_fails(self):
         events = [labelled("boss", ident=1), labelled("boss", event="unlabeled", ident=2),
@@ -171,15 +241,20 @@ class MergeGroup(unittest.TestCase):
             "head_sha": HEAD, "base_ref": "refs/heads/main",
             "head_ref": f"refs/heads/gh-readonly-queue/main/pr-{pr}-{MAIN}"}}
 
-    def queue(self):
-        return [{"position": 1, "headCommit": {"oid": "c" * 40}, "pullRequest": {"number": 8}},
-                {"position": 2, "headCommit": {"oid": HEAD}, "pullRequest": {"number": 9}},
-                {"position": 3, "headCommit": {"oid": "d" * 40}, "pullRequest": {"number": 10}}]
+    heads = {8: "8" * 40, 9: "9" * 40, 10: "0" * 40}
 
-    def run_group(self, exempt, gate=None, pr=9, queue=None):
+    def queue(self):
+        return [{"position": 1, "headCommit": {"oid": "c" * 40}, "pullRequest": {"number": 8, "headRefOid": "8" * 40}},
+                {"position": 2, "headCommit": {"oid": HEAD}, "pullRequest": {"number": 9, "headRefOid": "9" * 40}},
+                {"position": 3, "headCommit": {"oid": "d" * 40}, "pullRequest": {"number": 10, "headRefOid": "0" * 40}}]
+
+    def run_group(self, exempt, gate=None, pr=9, queue=None, approved=None, pulls=None):
+        approved = self.heads if approved is None else approved
         github = FakeGitHub(labels={n: [mh.LABEL] for n in exempt},
                             events={n: [labelled("boss")] for n in exempt},
-                            roles={"boss": "maintain"}, queue=self.queue() if queue is None else queue)
+                            roles={"boss": "maintain"}, queue=self.queue() if queue is None else queue,
+                            pulls=pulls or {n: (sha, "author") for n, sha in self.heads.items()},
+                            reviews={n: [reviewed("boss", commit=sha)] for n, sha in approved.items()})
         return mh.evaluate("merge_group", self.event(pr), github, lambda: gate or green(status="ERROR"))
 
     def test_green_main_passes(self):
@@ -195,6 +270,16 @@ class MergeGroup(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("#8 is not labelled", lines[-1])
 
+    def test_stale_approval_in_group_fails(self):
+        passed, lines = self.run_group([8, 9], approved={8: OLD, 9: self.heads[9]})
+        self.assertFalse(passed)
+        self.assertIn("#8 has no maintainer approval of its head " + self.heads[8], lines[-1])
+
+    def test_head_moved_since_queued_fails(self):
+        passed, lines = self.run_group([8, 9], pulls={8: (TIP, "author"), 9: (self.heads[9], "author")})
+        self.assertFalse(passed)
+        self.assertIn("failed closed: #8 head moved", lines[0])
+
     def test_unknown_group_fails(self):
         self.assertFalse(self.run_group([8, 9], queue=[])[0])
         self.assertFalse(self.run_group([8, 9], pr=10)[0])
@@ -202,9 +287,12 @@ class MergeGroup(unittest.TestCase):
         self.assertFalse(self.run_group([9], queue=broken)[0])
         orphan = [{"position": 1, "headCommit": {"oid": "c" * 40}}, *self.queue()[1:]]
         self.assertFalse(self.run_group([9], queue=orphan)[0])
+        headless = [{"position": 1, "headCommit": {"oid": "c" * 40}, "pullRequest": {"number": 8}},
+                    *self.queue()[1:]]
+        self.assertFalse(self.run_group([8, 9], queue=headless)[0])
 
     def test_queue_prs(self):
-        self.assertEqual(mh.queue_prs(self.queue(), HEAD, 9), [8, 9])
+        self.assertEqual(mh.queue_prs(self.queue(), HEAD, 9), {8: "8" * 40, 9: "9" * 40})
 
 
 class Response(io.BytesIO):
@@ -235,7 +323,8 @@ class Http(unittest.TestCase):
         events = [labelled("x", ident=i) for i in range(100)]
         mock, seen = respond({"status": "ahead"}, {"status": "diverged"}, {"labels": [{"name": mh.LABEL}]},
                              events, [labelled("y")], {"role_name": "maintain"},
-                             {"data": {"repository": {"mergeQueue": {"entries": {"nodes": [1]}}}}})
+                             {"data": {"repository": {"mergeQueue": {"entries": {"nodes": [1]}}}}},
+                             {"head": {"sha": TIP}, "user": {"login": "author"}}, [reviewed("boss")])
         with mock:
             self.assertTrue(self.github.reachable(MAIN))
             self.assertFalse(self.github.reachable(MAIN))
@@ -243,18 +332,26 @@ class Http(unittest.TestCase):
             self.assertEqual(len(self.github.events(7)), 101)
             self.assertEqual(self.github.role("a[bot]"), "maintain")
             self.assertEqual(self.github.queue(), [1])
+            self.assertEqual(self.github.pull(7), (TIP, "author"))
+            self.assertEqual(self.github.reviews(7), [reviewed("boss")])
         urls = [r.full_url for r in seen.requests]
         self.assertEqual(urls[0], f"https://api.test/repos/rckt-corp/app/compare/{MAIN}...main?per_page=1")
         self.assertIn("issues/7/events?per_page=100&page=2", urls[4])
         self.assertTrue(urls[5].endswith("collaborators/a%5Bbot%5D/permission"))
         self.assertEqual(json.loads(seen.requests[6].data)["variables"], {"owner": "rckt-corp", "name": "app"})
+        self.assertIn("headRefOid", json.loads(seen.requests[6].data)["query"])
+        self.assertTrue(urls[7].endswith("/repos/rckt-corp/app/pulls/7"))
+        self.assertTrue(urls[8].endswith("pulls/7/reviews?per_page=100&page=1"))
 
     def test_github_failures(self):
         error = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
         for bodies, call in ((error, lambda: self.github.reachable(MAIN)),
                              ({"message": "x"}, lambda: self.github.events(7)),
                              ({"errors": [{"message": "no"}]}, self.github.queue),
-                             ({"data": None}, self.github.queue)):
+                             ({"data": None}, self.github.queue),
+                             ({"head": {"sha": "short"}, "user": {"login": "a"}}, lambda: self.github.pull(7)),
+                             ({"head": {"sha": TIP}}, lambda: self.github.pull(7)),
+                             ({"message": "x"}, lambda: self.github.reviews(7))):
             with self.subTest(call=call), respond(bodies)[0], self.assertRaises(mh.Closed):
                 call()
         with patch.object(mh, "MAX_PAGES", 1), respond([{}] * 100)[0], self.assertRaises(mh.Closed):
@@ -298,6 +395,7 @@ class Main(unittest.TestCase):
         with patch.object(mh, "broker_gate", return_value=gate), \
                 patch.object(mh.GitHub, "reachable", return_value=True), \
                 patch.object(mh.GitHub, "labels", return_value=set()), \
+                patch.object(mh.GitHub, "pull", return_value=(TIP, "author")), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             code = mh.main({**self.env, **env})
         return code, out.getvalue()

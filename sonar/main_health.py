@@ -30,7 +30,7 @@ MAX_PAGES = 30
 QUEUE_QUERY = """query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     mergeQueue(branch: "main") {
-      entries(first: 100) { nodes { position headCommit { oid } pullRequest { number } } }
+      entries(first: 100) { nodes { position headCommit { oid } pullRequest { number headRefOid } } }
     }
   }
 }"""
@@ -99,16 +99,31 @@ class GitHub:
         issue = self.get(f"issues/{number}") or {}
         return {label.get("name") for label in issue.get("labels") or [] if isinstance(label, dict)}
 
-    def events(self, number):
+    def pages(self, path, what):
         found = []
         for page in range(1, MAX_PAGES + 1):
-            batch = self.get(f"issues/{number}/events", per_page=100, page=page)
+            batch = self.get(path, per_page=100, page=page)
             if not isinstance(batch, list):
-                raise Closed(f"issue events for #{number} are malformed")
+                raise Closed(f"{what} are malformed")
             found.extend(batch)
             if len(batch) < 100:
                 return found
-        raise Closed(f"#{number} has more than {MAX_PAGES * 100} issue events")
+        raise Closed(f"there are more than {MAX_PAGES * 100} {what}")
+
+    def events(self, number):
+        return self.pages(f"issues/{number}/events", f"issue events for #{number}")
+
+    def pull(self, number):
+        """Return (head sha, author login) for a pull request."""
+        pull = self.get(f"pulls/{number}") or {}
+        head = (pull.get("head") or {}).get("sha")
+        author = (pull.get("user") or {}).get("login")
+        if not isinstance(head, str) or not SHA.fullmatch(head) or not isinstance(author, str) or not author:
+            raise Closed(f"#{number} has no head commit or author")
+        return head, author
+
+    def reviews(self, number):
+        return self.pages(f"pulls/{number}/reviews", f"reviews for #{number}")
 
     def role(self, login):
         permission = self.get(f"collaborators/{urllib.parse.quote(login, safe='')}/permission") or {}
@@ -144,7 +159,7 @@ def gate_problem(gate, reachable):
 
 
 def queue_prs(entries, head_sha, head_pr):
-    """Return every PR whose changes the merge group commit carries.
+    """Return {PR number: PR head sha} for every PR the merge group commit carries.
 
     The queue is linear: each entry's commit is built on the entries ahead of
     it, so the group under test holds its own PR and every PR ahead of it.
@@ -158,17 +173,62 @@ def queue_prs(entries, head_sha, head_pr):
     position = entry.get("position")
     if not isinstance(position, int):
         raise Closed("merge queue entry has no position")
-    prs = set()
+    prs = {}
     for e in entries:
         if isinstance(e, dict) and isinstance(e.get("position"), int) and e["position"] <= position:
-            number = (e.get("pullRequest") or {}).get("number")
-            if not isinstance(number, int):
-                raise Closed("merge queue entry has no pull request")
-            prs.add(number)
-    return sorted(prs)
+            pull = e.get("pullRequest") or {}
+            number, head = pull.get("number"), pull.get("headRefOid")
+            if not isinstance(number, int) or not isinstance(head, str) or not SHA.fullmatch(head):
+                raise Closed("merge queue entry has no pull request head")
+            prs[number] = head
+    return dict(sorted(prs.items()))
 
 
-def exemption(number, github):
+def maintainer(actor, github):
+    """Return (True, login) for a repository admin or maintainer or the Remy app, else (False, why)."""
+    login = actor.get("login")
+    if login == REMY and actor.get("type") == "Bot":
+        return True, login
+    if not isinstance(login, str) or not login:
+        return False, "an unknown actor"
+    role = github.role(login)
+    if role in MAINTAINER_ROLES:
+        return True, login
+    return False, f"{login} (role {role or 'none'})"
+
+
+def approval(number, head, github):
+    """Return None when a maintainer other than the author approves head, else why not.
+
+    Each reviewer's latest decisive review counts (APPROVED, CHANGES_REQUESTED,
+    DISMISSED; comments and pending reviews don't change a decision). The
+    approval must name head in its server-recorded commit_id.
+    """
+    pull_head, author = github.pull(number)
+    if pull_head != head:
+        raise Closed(f"#{number} head moved from {head} to {pull_head}")
+    latest = {}
+    for review in sorted((r for r in github.reviews(number) if isinstance(r, dict)),
+                         key=lambda r: (r.get("submitted_at") or "", r.get("id") or 0)):
+        login = (review.get("user") or {}).get("login")
+        if isinstance(login, str) and review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[login] = review
+    refused = []
+    for login, review in latest.items():
+        if review["state"] != "APPROVED" or review.get("commit_id") != head:
+            continue
+        if login == author:
+            refused.append(f"{login} (the author)")
+            continue
+        ok, who = maintainer(review.get("user") or {}, github)
+        if ok:
+            return None
+        refused.append(who)
+    detail = f" (approved by {', '.join(refused)})" if refused else ""
+    return f"#{number} has no maintainer approval of its head {head}{detail}"
+
+
+def exemption(number, head, github):
     """Return None when the PR is validly exempt, else why it is not."""
     if LABEL not in github.labels(number):
         return f"#{number} is not labelled {LABEL}"
@@ -178,16 +238,10 @@ def exemption(number, github):
     changes.sort(key=lambda e: (e.get("created_at") or "", e.get("id") or 0))
     if not changes or changes[-1]["event"] != "labeled":
         return f"#{number} has no current {LABEL} labelled event"
-    actor = changes[-1].get("actor") or {}
-    login = actor.get("login")
-    if login == REMY and actor.get("type") == "Bot":
-        return None
-    if not isinstance(login, str) or not login:
-        return f"{LABEL} on #{number} has no known actor"
-    role = github.role(login)
-    if role in MAINTAINER_ROLES:
-        return None
-    return f"{LABEL} on #{number} was last applied by {login} (role {role or 'none'}), not a maintainer or Remy"
+    ok, who = maintainer(changes[-1].get("actor") or {}, github)
+    if not ok:
+        return f"{LABEL} on #{number} was last applied by {who}, not a maintainer or Remy"
+    return approval(number, head, github)
 
 
 def target(event_name, event):
@@ -222,8 +276,8 @@ def evaluate(event_name, event, github, gate, tracking=""):
         problem = gate_problem(result, github.reachable)
         if problem is None:
             return True, [f"main quality gate is OK at {result['revision']} ({url})."]
-        prs = [number] if head is None else queue_prs(github.queue(), head, number)
-        reasons = [reason for reason in (exemption(pr, github) for pr in prs) if reason]
+        prs = {number: github.pull(number)[0]} if head is None else queue_prs(github.queue(), head, number)
+        reasons = [reason for reason in (exemption(pr, sha, github) for pr, sha in prs.items()) if reason]
     except Closed as exc:
         return False, [f"SonarQube main-health failed closed: {exc}.", f"Dashboard: {url}"]
     shown = result.get("status") if result.get("status") != "OK" else "UNTRUSTED"
@@ -231,10 +285,11 @@ def evaluate(event_name, event, github, gate, tracking=""):
     message = f"main quality gate is {shown or 'missing'} since {since} ({url})."
     if tracking:
         message += f" Tracking: {tracking}."
-    message += f" Fix PRs need the {LABEL} label applied by a maintainer."
+    message += f" Fix PRs need a maintainer to apply the {LABEL} label and approve the PR's current head."
     if not reasons:
         exempt = ", ".join(f"#{pr}" for pr in prs)
-        return True, [message, f"Passing because {exempt} validly carry {LABEL} ({problem})."]
+        return True, [message, f"Passing because {exempt} validly carry {LABEL} with a maintainer"
+                               f" approval of the head ({problem})."]
     return False, [message, f"Detail: {problem}.", *reasons]
 
 
