@@ -127,6 +127,7 @@ jobs:
         env:
           PRIVATE: ${{ github.event.repository.private }}
           PROJECT_TOKEN: ${{ secrets.project_token }}
+          GITHUB_TOKEN: ${{ github.token }}
           CA: ${{ vars.SONAR_CI_CA }}
           SCANNER: ${{ steps.scanner.outputs.path }}
           RELEASE_VERSION: ${{ inputs.release_version }}
@@ -135,22 +136,31 @@ jobs:
         run: |
           set -euo pipefail
           key="rckt-corp_${GITHUB_REPOSITORY#*/}"
+          # Supply authorization through curl's stdin config, never its arguments.
+          auth_curl() {
+            local credential="$1"
+            shift
+            [[ "$credential" =~ ^[a-zA-Z0-9._~-]+$ ]] || return 1
+            printf 'header = "Authorization: Bearer %s"\n' "$credential" |
+              curl -q --config - "$@"
+          }
           if [[ "$PRIVATE" == true ]]; then
             printf '%s' "$CA" | base64 -d > "$RUNNER_TEMP/ca.pem"
             broker() {
-              local jwt
-              jwt=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              local jwt payload='{}'
+              if [[ $# -gt 1 ]]; then payload="$2"; fi
+              jwt=$(auth_curl "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" -fsS \
                 "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=rckt-sonar-ci" | jq -er .value) || return 1
               echo "::add-mask::$jwt" >&2
-              curl -fsS --max-time 60 --cacert "$RUNNER_TEMP/ca.pem" \
-                -H "Authorization: Bearer $jwt" --data '{}' \
+              auth_curl "$jwt" -fsS --max-time 60 --cacert "$RUNNER_TEMP/ca.pem" \
+                -H "Content-Type: application/json" --data "$payload" \
                 "https://sonar-ci.sonarqube.svc.cluster.local:8443/$1"
             }
             response=$(broker issue)
+            trap 'broker revoke >/dev/null 2>&1 || true' EXIT
             PROJECT_TOKEN=$(jq -er .token <<<"$response")
             echo "::add-mask::$PROJECT_TOKEN"
             key=$(jq -er .project <<<"$response")
-            trap 'broker revoke >/dev/null' EXIT
           fi
           export SONAR_TOKEN="${PROJECT_TOKEN:?Missing project token}"
           unset PROJECT_TOKEN
@@ -167,7 +177,101 @@ jobs:
           fi
           printf '### [SonarQube findings and quality gate](%s/dashboard?id=%s)\nCommit %s\n' \
             "$SONAR_HOST_URL" "$key" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN "$SCANNER" \
+          work_dir=""
+          # Invoked by the EXIT trap. Revoke even if directory cleanup fails.
+          # shellcheck disable=SC2329
+          cleanup() {
+            local status=$?
+            trap - EXIT
+            if [[ "$PRIVATE" == true ]]; then broker revoke >/dev/null 2>&1 || true; fi
+            if [[ -n "$work_dir" ]]; then rm -rf -- "$work_dir" || true; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          work_dir=$(mktemp -d "$RUNNER_TEMP/sonar-work.XXXXXX")
+          if env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_TOKEN "$SCANNER" \
             "-Dsonar.host.url=$SONAR_HOST_URL" "-Dsonar.projectKey=$key" \
-            "-Dsonar.scm.revision=$GITHUB_SHA" -Dsonar.qualitygate.wait=true \
-            -Dsonar.qualitygate.timeout=900 "${args[@]}"
+            "-Dsonar.scm.revision=$GITHUB_SHA" "-Dsonar.working.directory=$work_dir" -Dsonar.qualitygate.wait=true \
+            -Dsonar.qualitygate.timeout=900 "${args[@]}"; then
+            exit 0
+          else
+            scan_status=$?
+          fi
+          # Only a failed quality gate has actionable findings. Preserve the scanner
+          # status even if the report, broker, or current-head check is unavailable.
+          diagnostics() {
+            local task analysis payload result head
+            task=$(python3 -I - "$key" "$work_dir" <<'PYREPORT'
+          import os, re, stat, sys
+          path = os.path.join(sys.argv[2], "report-task.txt")
+          fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+          with os.fdopen(fd, "rb") as f:
+              info = os.fstat(f.fileno())
+              if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+                  sys.exit(1)
+              data = f.read(8193)
+          if len(data) > 8192:
+              sys.exit(1)
+          fields = {}
+          for line in data.decode("utf-8").splitlines():
+              key, sep, value = line.partition("=")
+              if not sep or key in fields:
+                  sys.exit(1)
+              fields[key] = value
+          if (fields.get("projectKey") != sys.argv[1] or
+              fields.get("serverUrl", "").rstrip("/") != "https://sonarqube.rckt.tech" or
+              not re.fullmatch(r"[A-Za-z0-9_-]{8,100}", fields.get("ceTaskId", ""), re.ASCII)):
+              sys.exit(1)
+          print(fields["ceTaskId"])
+          PYREPORT
+            ) || return 1
+            # CE task details require Execute Analysis. Use only the scanner's
+            # existing short-lived token, before its normal revocation.
+            analysis=$(auth_curl "$SONAR_TOKEN" -fsS --max-time 20 --max-filesize 2097152 \
+              "$SONAR_HOST_URL/api/ce/task?id=$task" | python3 -I -c '
+          import json, re, sys
+          data = json.loads(sys.stdin.read(2097153))
+          task = data.get("task", {})
+          if (not isinstance(task, dict) or task.get("id") != sys.argv[1] or
+              task.get("componentKey") != sys.argv[2] or task.get("status") != "SUCCESS" or
+              not isinstance(task.get("analysisId"), str) or
+              not re.fullmatch(r"[A-Za-z0-9_-]{8,100}", task["analysisId"], re.ASCII)):
+              sys.exit(1)
+          print(task["analysisId"])
+          ' "$task" "$key") || return 1
+            payload=$(jq -nc --arg id "$task" --arg analysis "$analysis" \
+              '{task_id:$id,analysis_id:$analysis}') || return 1
+            result=$(broker findings "$payload" 2>/dev/null) || return 1
+            head=$(auth_curl "$GITHUB_TOKEN" -fsS --max-time 20 \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/git/ref/heads/main" | jq -er .object.sha) || return 1
+            [[ "$head" == "$GITHUB_SHA" ]] || return 1
+            printf '%s' "$result" | python3 -I -c '
+          import json, re, sys
+          data = json.loads(sys.stdin.read(65537))
+          if (not isinstance(data, dict) or data.get("project") != sys.argv[1] or
+              data.get("revision") != sys.argv[2] or data.get("gate") != "ERROR" or
+              data.get("task_id") != sys.argv[3] or data.get("analysis_id") != sys.argv[4]):
+              sys.exit(1)
+          for c in data.get("conditions", [])[:50]:
+              if (isinstance(c, dict) and c.get("status") == "ERROR" and
+                  isinstance(c.get("metric"), str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", c["metric"], re.ASCII) and
+                  isinstance(c.get("actual"), str) and re.fullmatch(r"-?[0-9]{1,12}(?:[.][0-9]{1,8})?", c["actual"], re.ASCII)):
+                  print("Sonar gate:", c["metric"], c["actual"], "ERROR")
+          for f in data.get("findings", [])[:20]:
+              if not isinstance(f, dict):
+                  continue
+              rule, path, line = f.get("rule"), f.get("path"), f.get("line")
+              if (isinstance(rule, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}:S[0-9]{1,8}", rule, re.ASCII) and
+                  isinstance(path, str) and len(path) <= 255 and
+                  all(p not in (".", "..") and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", p, re.ASCII) for p in path.split("/")) and
+                  type(line) is int and 1 <= line <= 10000000):
+                  print("Sonar finding:", rule, path + ":" + str(line))
+          ' "$key" "$GITHUB_SHA" "$task" "$analysis"
+          }
+          if [[ "$PRIVATE" == true && "$scan_status" == 3 ]]; then
+            if ! diagnostics 2>/dev/null; then
+              echo "Sonar diagnostics unavailable for this revision."
+            fi
+          fi
+          exit "$scan_status"
