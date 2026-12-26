@@ -245,21 +245,28 @@ def exemption(number, head, github):
 
 
 def target(event_name, event):
-    """Return (head merge-group sha, head PR) for a supported event, or fail closed."""
+    """Return (merge-group head sha or None, head PR, PR head sha or None), or fail closed.
+
+    For a pull_request event the PR head is the commit this check is reported on,
+    taken from the event, so the exemption is judged for that commit only.
+    """
     if (event.get("repository") or {}).get("private") is not True:
         raise Closed("main-health needs a private repository: the broker serves only private repositories")
     if event_name == "pull_request":
         pull = event.get("pull_request") or {}
         if (pull.get("base") or {}).get("ref") != "main" or not isinstance(pull.get("number"), int):
             raise Closed("main-health only checks pull requests into main")
-        return None, pull["number"]
+        sha = (pull.get("head") or {}).get("sha")
+        if not SHA.fullmatch(sha or ""):
+            raise Closed("pull request event has no valid head sha")
+        return None, pull["number"], sha
     if event_name == "merge_group":
         group = event.get("merge_group") or {}
         match = QUEUE_REF.fullmatch(group.get("head_ref") or "")
         head = group.get("head_sha")
         if group.get("base_ref") != "refs/heads/main" or not match or not SHA.fullmatch(head or ""):
             raise Closed("main-health only checks merge groups for main")
-        return head, int(match[1])
+        return head, int(match[1]), None
     raise Closed(f"main-health does not support the {event_name} event")
 
 
@@ -267,7 +274,7 @@ def evaluate(event_name, event, github, gate, tracking=""):
     """Return (passed, message lines)."""
     key = "rckt-corp_" + github.repository.partition("/")[2]
     try:
-        head, number = target(event_name, event)
+        head, number, pr_head = target(event_name, event)
         result = gate()
     except Closed as exc:
         return False, [f"SonarQube main-health failed closed: {exc}.", f"Dashboard: {DASHBOARD}{key}"]
@@ -276,7 +283,7 @@ def evaluate(event_name, event, github, gate, tracking=""):
         problem = gate_problem(result, github.reachable)
         if problem is None:
             return True, [f"main quality gate is OK at {result['revision']} ({url})."]
-        prs = {number: github.pull(number)[0]} if head is None else queue_prs(github.queue(), head, number)
+        prs = {number: pr_head} if head is None else queue_prs(github.queue(), head, number)
         reasons = [reason for reason in (exemption(pr, sha, github) for pr, sha in prs.items()) if reason]
     except Closed as exc:
         return False, [f"SonarQube main-health failed closed: {exc}.", f"Dashboard: {url}"]
