@@ -18,6 +18,7 @@ import unittest
 import pr_gate as pg
 
 REPO = "rckt-corp/app"
+ORIGINAL = "def ok():\n    return 1\n"
 WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "sonar-analysis.yml"
 
 
@@ -99,19 +100,25 @@ class Decide(unittest.TestCase):
         self.assertEqual(action, "queue")
         self.assertIn("sonarqube / main-health", message)
 
-    def test_fork_passes_without_scanning(self):
-        self.assertEqual(pg.decide(None, "pull_request", event(head_repo="evil/app"), REPO)[0], "fork")
-        deleted = event()
-        deleted["pull_request"]["head"]["repo"] = None
-        self.assertEqual(pg.decide(None, "pull_request", deleted, REPO)[0], "fork")
+    def test_fork_fails_closed(self):
+        for head in ({"repo": {"full_name": "evil/app"}}, {"repo": None}, None):
+            pull = event()
+            pull["pull_request"]["head"] = head
+            with self.subTest(head=head), self.assertRaises(pg.Closed) as caught:
+                pg.decide(None, "pull_request", pull, REPO)
+            self.assertEqual(str(caught.exception), pg.FORK)
+        self.assertIn("no OIDC token", pg.FORK)
+        self.assertIn("maintainer must push the commit to a branch in this repository", pg.FORK)
 
     def test_other_events_and_bases_fail_closed(self):
         with self.assertRaises(pg.Closed):
             pg.decide(None, "push", event(), REPO)
         with self.assertRaises(pg.Closed):
-            pg.decide(None, "pull_request", event(base="develop"), REPO)
-        with self.assertRaises(pg.Closed):
             pg.decide(None, "pull_request_target", event(), REPO)
+        for pull in (event(base="develop"), event(base="develop", head_repo="evil/app"), {}):
+            with self.subTest(pull=pull), self.assertRaises(pg.Closed) as caught:
+                pg.decide(None, "pull_request", pull, REPO)
+            self.assertEqual(str(caught.exception), pg.NOT_MAIN)
 
 
 class Scope(unittest.TestCase):
@@ -318,13 +325,103 @@ class Artifacts(unittest.TestCase):
         self.root = Path(self.temp.name, "workspace")
         self.staging = Path(self.temp.name, "staging")
         self.root.mkdir()
-        (self.root / ".git").mkdir()
+        git(self.root, "init", "-q", "-b", "main")
+        (self.root / "src").mkdir()
+        (self.root / "src" / "app.py").write_text(ORIGINAL)
+        os.symlink("app.py", self.root / "src" / "alias.py")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "head")
+        self.env = {"GITHUB_WORKSPACE": str(self.root), "STAGING": str(self.staging)}
 
     def stage(self, index, files):
         for name, content in files.items():
             path = self.staging / str(index) / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
+
+    def place_one(self, files, path="."):
+        shutil.rmtree(self.staging, ignore_errors=True)
+        self.stage(1, files)
+        with contextlib.redirect_stdout(io.StringIO()):
+            pg.place_artifacts({**self.env, "ARTIFACT1": "cov", "PATH1": path})
+
+    def test_artifact_cannot_replace_a_tracked_file(self):
+        for files, path in (({"src/app.py": "def ok():\n    return 2\n"}, "."),
+                            ({"app.py": "def ok():\n    return 2\n"}, "src")):
+            with self.subTest(files=files, path=path), self.assertRaises(pg.Closed) as caught:
+                self.place_one(files, path)
+            self.assertIn("tracked", str(caught.exception))
+            self.assertEqual((self.root / "src" / "app.py").read_text(), ORIGINAL)
+
+    def test_artifact_cannot_recreate_a_removed_tracked_link(self):
+        self.assertEqual(pg.remove_symlinks(str(self.root)), 1)
+        for files in ({"src/alias.py": "x = 1\n"}, {"src/alias.py/inner.py": "x = 1\n"}):
+            with self.subTest(files=files), self.assertRaises(pg.Closed):
+                self.place_one(files)
+            self.assertFalse(os.path.lexists(self.root / "src" / "alias.py"))
+
+    def test_artifact_cannot_overwrite_an_existing_file(self):
+        (self.root / "coverage.xml").write_text("first")
+        with self.assertRaises(pg.Closed) as caught:
+            self.place_one({"coverage.xml": "second"})
+        self.assertIn("already exists", str(caught.exception))
+        self.assertEqual((self.root / "coverage.xml").read_text(), "first")
+        self.stage(2, {"lcov.info": "a"})
+        self.stage(3, {"lcov.info": "b"})
+        with self.assertRaises(pg.Closed), contextlib.redirect_stdout(io.StringIO()):
+            pg.place_artifacts({**self.env, "ARTIFACT2": "a", "ARTIFACT3": "b"})
+        self.assertEqual((self.root / "lcov.info").read_text(), "a")
+
+    def test_copy_file_refuses_existing_files_and_links(self):
+        source = Path(self.temp.name, "source")
+        source.write_text("new")
+        os.symlink(Path(self.temp.name, "missing"), self.root / "dangling")
+        for existing in (self.root / "src" / "app.py", self.root / "dangling"):
+            with self.subTest(existing=existing), self.assertRaises(pg.Closed):
+                pg.copy_file(source, existing)
+        self.assertEqual((self.root / "src" / "app.py").read_text(), ORIGINAL)
+        self.assertFalse(Path(self.temp.name, "missing").exists())
+
+    def test_artifact_cannot_create_protected_names(self):
+        for name in (".gitignore", "sub/.gitattributes", "sonar-project.properties", "a/.GITIGNORE",
+                     ".git", "sub/.git"):
+            with self.subTest(name=name), self.assertRaises(pg.Closed):
+                self.place_one({name: "**/*\n"})
+            if name != ".git":
+                self.assertFalse(os.path.lexists(self.root / name))
+
+    def test_tracked_tree_check(self):
+        entries = pg.index_entries(self.root)
+        self.assertEqual(entries, {"src/app.py": b"100644", "src/alias.py": pg.SYMLINK})
+        pg.check_tracked_tree(self.root, entries)
+        os.unlink(self.root / "src" / "alias.py")
+        pg.check_tracked_tree(self.root, entries)
+        (self.root / "src" / "app.py").write_text("def ok():\n    return 2\n")
+        with self.assertRaises(pg.Closed) as caught:
+            pg.check_tracked_tree(self.root, entries)
+        self.assertIn("src/app.py", str(caught.exception))
+        os.unlink(self.root / "src" / "app.py")
+        with self.assertRaises(pg.Closed):
+            pg.check_tracked_tree(self.root, entries)
+
+    def test_place_artifacts_checks_the_tree_after_placing(self):
+        def tampering_git(args, cwd):
+            if args[0] == "status":
+                (self.root / "src" / "app.py").write_text("tampered\n")
+            return pg.run_git(args, cwd)
+
+        self.stage(1, {"coverage.xml": "<x/>"})
+        with self.assertRaises(pg.Closed), contextlib.redirect_stdout(io.StringIO()):
+            pg.place_artifacts({**self.env, "ARTIFACT1": "cov"}, tampering_git)
+
+    def test_git_failures_fail_closed(self):
+        def failing_git(args, cwd):
+            return subprocess.CompletedProcess(args, 128, b"", b"fatal")
+
+        with self.assertRaises(pg.Closed):
+            pg.index_entries(self.root, failing_git)
+        with self.assertRaises(pg.Closed):
+            pg.check_tracked_tree(self.root, {}, failing_git)
 
     def test_safe_parts(self):
         self.assertEqual(pg.safe_parts("."), ())
@@ -347,21 +444,21 @@ class Artifacts(unittest.TestCase):
     def test_place_never_writes_into_git_or_through_links(self):
         self.stage(1, {".git/config": "[core]\nfsmonitor = evil\n"})
         with self.assertRaises(pg.Closed):
-            pg.place(self.staging / "1", self.root, ())
+            pg.place(self.staging / "1", self.root, (), frozenset())
         outside = Path(self.temp.name, "outside")
         outside.mkdir()
         os.symlink(outside, self.root / "link")
         self.stage(2, {"link/x": "x"})
         with self.assertRaises(pg.Closed):
-            pg.place(self.staging / "2", self.root, ())
+            pg.place(self.staging / "2", self.root, (), frozenset())
         self.assertEqual(list(outside.iterdir()), [])
-        self.assertFalse((self.root / ".git" / "config").exists())
+        self.assertNotIn("evil", (self.root / ".git" / "config").read_text())
 
     def test_place_skips_links_in_the_artifact(self):
         self.stage(1, {"real": "r"})
         os.symlink("/etc/passwd", self.staging / "1" / "leak")
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(pg.place(self.staging / "1", self.root, ()), 1)
+            self.assertEqual(pg.place(self.staging / "1", self.root, (), frozenset()), 1)
         self.assertFalse((self.root / "leak").exists())
 
     def test_missing_download(self):
@@ -372,13 +469,13 @@ class Artifacts(unittest.TestCase):
             pg.place_artifacts(env)
 
     def test_remove_symlinks(self):
-        (self.root / "src").mkdir()
-        (self.root / "src" / "a.py").write_text("a")
-        os.symlink("/proc/self/environ", self.root / "src" / "env.py")
+        (self.root / "lib").mkdir()
+        (self.root / "lib" / "a.py").write_text("a")
+        os.symlink("/proc/self/environ", self.root / "lib" / "env.py")
         os.symlink(self.temp.name, self.root / "up")
         os.symlink("x", self.root / ".git" / "kept")
-        self.assertEqual(pg.remove_symlinks(str(self.root)), 2)
-        self.assertTrue((self.root / "src" / "a.py").exists())
+        self.assertEqual(pg.remove_symlinks(str(self.root)), 3)
+        self.assertTrue((self.root / "lib" / "a.py").exists())
         self.assertFalse(os.path.lexists(self.root / "up"))
         self.assertTrue(os.path.lexists(self.root / ".git" / "kept"))
 
@@ -426,8 +523,9 @@ class Prepare(unittest.TestCase):
         for env in (runner_env(SONAR_PR_GATE="off"), runner_env(GITHUB_EVENT_NAME="merge_group")):
             with self.assertRaises(pg.Closed):
                 pg.prepare({**env, "GITHUB_WORKSPACE": "."}, event(), claims())
-        with self.assertRaises(pg.Closed):
-            pg.prepare(runner_env(GITHUB_WORKSPACE="."), event(head_repo="evil/app"), claims())
+        for pull in (event(head_repo="evil/app"), event(base="develop")):
+            with self.assertRaises(pg.Closed):
+                pg.prepare(runner_env(GITHUB_WORKSPACE="."), pull, claims())
 
     def test_unsafe_artifact_path_fails_before_git(self):
         def no_git(args, cwd):
@@ -476,6 +574,33 @@ class Workflow(unittest.TestCase):
     def test_docs_rule_matches_analyze(self):
         pattern = re.search(r'return not re\.fullmatch\(rb"(.*?)", path\)', self.text)[1]
         self.assertEqual(pattern.encode(), pg.DOCS.pattern)
+
+    def pr_gate(self):
+        return self.text[self.text.index("\n  pr-gate:\n"):]
+
+    def decision_step(self):
+        job = self.pr_gate()
+        return job[:job.index("      - name: Check out the pull request as data")]
+
+    def test_pr_gate_runs_for_every_pull_request_and_merge_group(self):
+        condition = re.search(r"\n    if: (.*)\n", self.pr_gate())[1]
+        self.assertEqual(condition, "github.repository_owner_id == '166522482' && "
+                                    "(github.event_name == 'merge_group' || github.event_name == 'pull_request')")
+
+    def test_decision_step_fails_other_bases_and_forks(self):
+        step = self.decision_step()
+        self.assertIn('"$EVENT_NAME" != pull_request || "$BASE_REF" != main', step)
+        self.assertIn('"$HEAD_REPO" != "$GITHUB_REPOSITORY"', step)
+        for message in (pg.NOT_MAIN, pg.FORK):
+            self.assertIn(f'kind=error\n            message="{message}"', step)
+        self.assertIn('[[ "$kind" != error ]] || exit 1', step)
+        self.assertNotIn("curl", step)
+        self.assertNotIn("ACTIONS_ID_TOKEN", step)
+
+    def test_scanner_ignores_scm_exclusions(self):
+        job = self.pr_gate()
+        start = job.index("args=(")
+        self.assertIn("-Dsonar.scm.exclusions.disabled=true", job[start:job.index(")", start)].split())
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, edited]
   merge_group:
     types: [checks_requested]
 permissions: {}
@@ -43,20 +44,32 @@ Don't add `if` to the caller job. GitHub counts a skipped required check as
 passing, and the queue needs `sonarqube / pr-gate` to report on merge groups.
 `needs` on a coverage job is fine.
 
+List `types: [opened, synchronize, reopened, edited]` under `pull_request`.
+`edited` fires when a pull request's base branch changes, so a pull request
+retargeted to main gets a fresh `sonarqube / pr-gate` run instead of keeping a
+result from its old base. The `pr-gate` job itself runs for every
+`pull_request` and `merge_group` event and never skips: a pull request whose
+base isn't main fails it (`branches: [main]` above just stops those runs).
+
 ### What it does
 
 | Event | Result |
 | --- | --- |
 | `SONAR_PR_GATE` is `off` | Passes with a warning that names the switch. Nothing else runs. |
 | `merge_group` | Passes with a notice. The gate ran on the PR, and `sonarqube / main-health` guards the queue. No scan, no token. |
-| `pull_request` from a fork | Passes with a notice. Forks get no OIDC token. No scan, no broker call. |
+| `pull_request` into another branch | Fails with an error. No checkout, no token. Retarget to main (`edited`) for a fresh run. |
+| `pull_request` from a fork | Fails with an error. Forks get no OIDC token, so they can't be analysed: a maintainer must push the commit to a branch in this repository and open the pull request from there. No checkout, no token. |
 | `pull_request` into main, docs only | Passes with a notice. Same docs-only rule as `analyze` (`include_readme` applies), applied to the diff from the merge base of base and head to head. If the diff can't be computed, it scans. |
 | `pull_request` into main | Scans the PR head. The job fails unless the PR quality gate is `OK`. |
-| Any other event, or a pull request into another branch | The job is skipped. |
+| Any other event (for example `push`) | The job is skipped. It isn't the required check for those events. |
 
-The kill switch and the fork and merge-group decisions are made before any
-network call, checkout or token request. `pr_gate.py` re-checks them and
-fails closed if it disagrees.
+The kill switch, merge-group, base-branch and fork decisions are made in the
+job's first step, before any network call, checkout or token request.
+`pr_gate.py` (`decide`) re-checks them and fails closed if it disagrees.
+
+A merge group passes without a scan because a pull request can enter the queue
+only after its own required `sonarqube / pr-gate` passed on its head, and
+`sonarqube / main-health` guards the queue.
 
 A scan passes `sonar.pullrequest.key` (the event's PR number, which must
 match the OIDC `ref` `refs/pull/<n>/merge`), `sonar.pullrequest.branch`
@@ -77,9 +90,19 @@ shows the gate status.
 - Nothing from the checkout is executed or sourced. The scanner is the
   checksum-verified binary that `analyze` uses.
 - Symbolic links in the PR tree are deleted before analysis.
-- Coverage artifacts (`artifactN`, `pathN`, `optional`) are downloaded to a
-  staging directory, then copied in as plain files. `pathN` must be relative,
-  inside the workspace and outside `.git`. Links are never followed.
+- Coverage artifacts (`artifactN`, `pathN`, `optional`) come from jobs that
+  ran PR code, so they are untrusted too. They are downloaded to a staging
+  directory, then copied in as new plain files. `pathN` must be relative,
+  inside the workspace and outside `.git`. Links are never followed. Each file
+  is created with `O_CREAT|O_EXCL|O_NOFOLLOW`, so an existing file fails the
+  check. A file at or under a path tracked at the PR head (`git ls-files`),
+  anything under `.git`, and any file named `.gitignore`, `.gitattributes` or
+  `sonar-project.properties` fail the check. After placement, `git status`
+  must show no change to tracked files apart from the deleted symbolic links.
+- SCM exclusions are off (`-Dsonar.scm.exclusions.disabled=true`). The
+  scanner would otherwise skip files that `.gitignore` names, and a PR could
+  add a `.gitignore` that hides its own code. Exclusions come only from the
+  base-derived `sonar.exclusions`.
 - A branch name containing `${` fails the check, because the scanner expands
   placeholders.
 - The scanner gets only `PATH`, locale, `JAVA_HOME`, proxy variables, its
@@ -119,6 +142,17 @@ change takes effect on PRs after it merges.
 - The base commit is missing from the checkout, or the base
   `sonar-project.properties` is malformed: fails.
 - A missing OIDC token (the caller didn't grant `id-token: write`): fails.
+- A pull request into a branch other than main, or from a fork: fails.
+- A coverage artifact that would overwrite a file, create a tracked or
+  protected path, or change a tracked file: fails.
+
+### Known limits
+
+- A same-repository pull request can edit its own caller workflow, for
+  example to drop the `sonarqube` job or repin it. Org-level required
+  workflows would close that; the decision belongs to RCK-2052.
+- Dependabot pull requests get no OIDC token, so they fail closed until a
+  policy for them is chosen.
 
 ### Kill switch and rollback
 

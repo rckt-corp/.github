@@ -175,15 +175,18 @@ jobs:
     # Callers name their job `sonarqube`, so this check is `sonarqube / pr-gate`.
     # The pull request's tree is untrusted data: no PR code runs here, and the
     # scanner settings come only from the base branch.
-    if: github.repository_owner_id == '166522482' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.base_ref == 'main'))
+    # Runs for every pull request and merge group: a skipped required check
+    # counts as passing, so unsupported cases fail in the decision step instead.
+    if: github.repository_owner_id == '166522482' && (github.event_name == 'merge_group' || github.event_name == 'pull_request')
     runs-on: ${{ github.event.repository.private && 'muppita-arc-lite' || 'ubuntu-24.04' }}
     timeout-minutes: 35
     steps:
-      - name: Honour the kill switch, merge groups and forks
+      - name: Honour the kill switch and merge groups, and refuse other bases and forks
         id: decide
         env:
           GATE_OFF: ${{ vars.SONAR_PR_GATE == 'off' }}
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           # Runs before any network call, checkout or token request.
@@ -194,9 +197,12 @@ jobs:
           elif [[ "$EVENT_NAME" == merge_group ]]; then
             kind=notice
             message='The PR-level gate ran on the pull request; sonarqube / main-health guards the merge queue. Passing without analysis.'
+          elif [[ "$EVENT_NAME" != pull_request || "$BASE_REF" != main ]]; then
+            kind=error
+            message="pr-gate only analyses pull requests into main; this pull request targets another branch."
           elif [[ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
-            kind=notice
-            message='Pull requests from forks are not analysed: they get no OIDC token. Passing without analysis.'
+            kind=error
+            message="Pull requests from forks can't be analysed: they get no OIDC token. A maintainer must push the commit to a branch in this repository and open the pull request from there."
           else
             echo "scan=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -204,6 +210,7 @@ jobs:
           echo "::$kind title=sonarqube / pr-gate::$message"
           printf '### SonarQube pull request gate\n\n%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
           echo "scan=false" >> "$GITHUB_OUTPUT"
+          [[ "$kind" != error ]] || exit 1
       - name: Check out the pull request as data
         if: steps.decide.outputs.scan == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -295,7 +302,7 @@ jobs:
           path: ${{ runner.temp }}/sonar-pr-artifacts/4
           run-id: ${{ inputs.source_run || github.run_id }}
           github-token: ${{ github.token }}
-      - name: Place coverage artifacts outside .git and links
+      - name: Place coverage artifacts as new untracked files outside .git and links
         if: steps.prepare.outputs.scan == 'true'
         env:
           GATE: ${{ steps.prepare.outputs.script }}
@@ -349,6 +356,8 @@ jobs:
           set -euo pipefail
           # Written after the artifacts are placed and outside the checkout: the
           # scanner never reads the pull request's own sonar-project.properties.
+          # SCM exclusions are off, so a .gitignore in the PR can't hide its own
+          # files; exclusions come only from the base-derived sonar.exclusions.
           work="$(mktemp -d "$RUNNER_TEMP/sonar-pr-scan.XXXXXX")"
           settings="$work/sonar-project.properties"
           base64 -d <<<"$PROPERTIES" > "$settings"
@@ -383,6 +392,7 @@ jobs:
                 "-Dproject.settings=$settings" "-Dsonar.projectBaseDir=$GITHUB_WORKSPACE"
                 "-Dsonar.scm.revision=$HEAD_SHA" "-Dsonar.pullrequest.key=$PR_NUMBER"
                 "-Dsonar.pullrequest.branch=$PR_BRANCH" "-Dsonar.pullrequest.base=$PR_BASE"
+                -Dsonar.scm.exclusions.disabled=true
                 -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=900)
           # Scanner output can echo PR-controlled text: it must not issue workflow commands.
           stop="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"

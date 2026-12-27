@@ -79,6 +79,14 @@ UTF8 = "utf-8"
 ASCII = "ascii"
 UTF16 = "utf-16-le"
 SURROGATES = "surrogatepass"
+# The workflow's decision step prints these same messages (test_pr_gate checks it).
+NOT_MAIN = f"pr-gate only analyses pull requests into {BASE}; this pull request targets another branch."
+FORK = ("Pull requests from forks can't be analysed: they get no OIDC token. A maintainer must push "
+        "the commit to a branch in this repository and open the pull request from there.")
+# An artifact may not create these anywhere: they change what git or the scanner reads.
+PROTECTED = frozenset({".gitignore", ".gitattributes", PROPERTIES})
+SYMLINK = b"120000"
+GIT_DIR = ".git"
 
 
 class Closed(Exception):
@@ -96,7 +104,7 @@ class PullRequest(NamedTuple):
 # Event, kill switch and fork decision ------------------------------------------------------------
 
 def decide(switch, event_name, event, repository):
-    """Return (action, message). action is off, queue, fork or scan; unsupported events fail closed.
+    """Return (action, message). action is off, queue or scan; everything else fails closed.
 
     The workflow makes the same decision before any network call, checkout or
     token request. This re-check runs after the script is loaded and must agree.
@@ -107,12 +115,13 @@ def decide(switch, event_name, event, repository):
     if event_name == "merge_group":
         return "queue", ("The PR-level gate ran on the pull request; sonarqube / main-health "
                          "guards the merge queue. Passing without analysis.")
+    if event_name != PULL_REQUEST:
+        raise Closed(f"pr-gate only checks pull requests and merge groups, not {event_name or 'unknown'} events")
     pull = event.get(PULL_REQUEST) or {}
-    if event_name != PULL_REQUEST or (pull.get("base") or {}).get("ref") != BASE:
-        raise Closed(f"pr-gate only checks pull requests into {BASE}, not {event_name or 'an unknown'} events")
-    head_repo = ((pull.get("head") or {}).get("repo") or {}).get("full_name")
-    if head_repo != repository:
-        return "fork", "Pull requests from forks are not analysed: they get no OIDC token. Passing without analysis."
+    if (pull.get("base") or {}).get("ref") != BASE:
+        raise Closed(NOT_MAIN)
+    if ((pull.get("head") or {}).get("repo") or {}).get("full_name") != repository:
+        raise Closed(FORK)
     return "scan", "Analysing the pull request."
 
 
@@ -366,7 +375,7 @@ def safe_parts(text):
     if not text or "\0" in text or "\\" in text or text.startswith("/"):
         raise Closed(f"artifact path {text!r} must be a relative path inside the workspace")
     parts = tuple(part for part in text.split("/") if part not in ("", "."))
-    if any(part == ".." or part.lower() == ".git" for part in parts):
+    if any(part == ".." or part.lower() == GIT_DIR for part in parts):
         raise Closed(f"artifact path {text!r} must stay inside the workspace and outside .git")
     return parts
 
@@ -385,7 +394,7 @@ def directory(root, parts):
     """Create root/parts one level at a time, refusing links and .git, and return it."""
     current = root
     for part in parts:
-        if part.lower() == ".git":
+        if part.lower() == GIT_DIR:
             raise Closed("artifact would write into .git")
         current = current / part
         if current.is_symlink() or (current.exists() and not current.is_dir()):
@@ -395,13 +404,27 @@ def directory(root, parts):
     return current
 
 
+def check_destination(parts, tracked):
+    """Refuse an artifact file at a protected name, under .git, or at or under a path tracked at the PR head."""
+    name = "/".join(parts)
+    if parts[-1].lower() in PROTECTED or any(part.lower() == GIT_DIR for part in parts):
+        raise Closed(f"artifact file {name!r} has a name that changes what git or the scanner reads")
+    if any("/".join(parts[:end]) in tracked for end in range(1, len(parts) + 1)):
+        raise Closed(f"artifact file {name!r} would replace a file tracked by the pull request")
+
+
 def copy_file(source, destination):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-    with open(source, "rb") as reader, os.fdopen(os.open(destination, flags, 0o644), "wb") as writer:
+    """Create destination as a new file. An existing file or link there fails closed."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(destination, flags, 0o644)
+    except FileExistsError as exc:
+        raise Closed(f"artifact destination {destination} already exists") from exc
+    with open(source, "rb") as reader, os.fdopen(descriptor, "wb") as writer:
         shutil.copyfileobj(reader, writer)
 
 
-def place(source, root, parts):
+def place(source, root, parts, tracked):
     """Copy regular files under source into root/parts. Links in the artifact are skipped. Returns a count."""
     copied = 0
     for current, subdirs, files in os.walk(source):
@@ -409,12 +432,41 @@ def place(source, root, parts):
         subdirs[:] = [name for name in subdirs if not os.path.islink(os.path.join(current, name))]
         for name in files:
             path = os.path.join(current, name)
-            if os.path.islink(path) or name.lower() == ".git":
+            if os.path.islink(path):
                 print(f"Skipping {json.dumps(os.path.relpath(path, source))} in the artifact: not a plain file.")
                 continue
+            check_destination((*parts, *relative, name), tracked)
             copy_file(path, directory(root, (*parts, *relative)) / name)
             copied += 1
     return copied
+
+
+def index_entries(root, git=run_git):
+    """Return {path: mode} for every file tracked at the PR head (the checkout's index)."""
+    listing = git(["ls-files", "--stage", "-z"], root)
+    if listing.returncode != 0:
+        raise Closed("cannot list the files tracked by the pull request")
+    entries = {}
+    for record in listing.stdout.split(b"\0"):
+        meta, _, path = record.partition(b"\t")
+        if path:
+            entries[os.fsdecode(path)] = meta.split(b" ")[0]
+    return entries
+
+
+def check_tracked_tree(root, entries, git=run_git):
+    """Fail closed unless the only change to tracked files is the deletion of tracked symbolic links."""
+    status = git(["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=all",
+                  "--no-renames"], root)
+    if status.returncode != 0:
+        raise Closed("cannot compare the checkout with the pull request head")
+    changed = []
+    for record in filter(None, status.stdout.split(b"\0")):
+        path = os.fsdecode(record[3:])
+        if record[:2] != b" D" or entries.get(path) != SYMLINK:
+            changed.append(path)
+    if changed:
+        raise Closed(f"tracked files changed after checkout: {', '.join(sorted(changed)[:5])}")
 
 
 def remove_symlinks(workspace):
@@ -422,7 +474,7 @@ def remove_symlinks(workspace):
     removed = 0
     for current, subdirs, files in os.walk(workspace):
         if os.path.samefile(current, workspace):
-            subdirs[:] = [name for name in subdirs if name != ".git"]
+            subdirs[:] = [name for name in subdirs if name != GIT_DIR]
         for name in [*subdirs, *files]:
             path = os.path.join(current, name)
             if os.path.islink(path):
@@ -478,9 +530,11 @@ def prepare(env, event, claims, git=run_git):
     return {"scan": "true", "pr": str(pr.number), "base": pr.base, "head": pr.head, "properties": encoded}
 
 
-def place_artifacts(env):
-    """Copy each downloaded artifact from its staging directory into the workspace."""
+def place_artifacts(env, git=run_git):
+    """Copy each downloaded artifact from its staging directory into the workspace, then check the tree."""
     root, staging = Path(env["GITHUB_WORKSPACE"]), Path(env["STAGING"])
+    entries = index_entries(root, git)
+    tracked = frozenset(entries)
     for index, name, parts in artifact_inputs(env):
         source = staging / str(index)
         if not source.is_dir():
@@ -488,8 +542,9 @@ def place_artifacts(env):
                 print(f"Coverage artifact {json.dumps(name)} was not downloaded; it is optional.")
                 continue
             raise Closed(f"coverage artifact {name!r} was not downloaded")
-        count = place(source, root, parts)
+        count = place(source, root, parts, tracked)
         print(f"Placed {count} file(s) from coverage artifact {json.dumps(name)}.")
+    check_tracked_tree(root, entries, git)
 
 
 def run(mode, env):
