@@ -177,7 +177,10 @@ jobs:
     # scanner settings come only from the base branch.
     # Runs for every pull request and merge group: a skipped required check
     # counts as passing, so unsupported cases fail in the decision step instead.
-    if: github.repository_owner_id == '166522482' && (github.event_name == 'merge_group' || github.event_name == 'pull_request')
+    # !cancelled() keeps it running when a job the caller needs failed or was
+    # skipped. Without a status function the job would inherit success() from
+    # the caller's needs and be skipped, which would pass the required check.
+    if: ${{ !cancelled() && github.repository_owner_id == '166522482' && (github.event_name == 'merge_group' || github.event_name == 'pull_request') }}
     runs-on: ${{ github.event.repository.private && 'muppita-arc-lite' || 'ubuntu-24.04' }}
     timeout-minutes: 35
     steps:
