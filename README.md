@@ -43,9 +43,9 @@ jobs:
 `needs` on coverage jobs is fine, with `if: always()` (or a condition that is
 true for every `pull_request` and `merge_group` event) so the gate still runs
 when a coverage job fails or is skipped. Set `optional: true` if an artifact may
-be missing. `pr-gate` starts with `!cancelled()`, so a failed or skipped needed
-job never skips it; it fails closed on a missing artifact unless `optional` is
-set. If the caller job itself is skipped, GitHub reports one check named after
+be missing. `pr-gate` starts with `always()`, so a failed or skipped needed
+job never skips it, and a cancelled run fails it; it fails closed on a missing
+artifact unless `optional` is set. If the caller job itself is skipped, GitHub reports one check named after
 the caller and never creates `sonarqube / pr-gate`, so the required check stays
 missing and the pull request stays blocked. Don't skip the caller on pull
 requests by change detection: the gate's own docs-only filter passes those.

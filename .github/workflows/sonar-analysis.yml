@@ -177,13 +177,20 @@ jobs:
     # scanner settings come only from the base branch.
     # Runs for every pull request and merge group: a skipped required check
     # counts as passing, so unsupported cases fail in the decision step instead.
-    # !cancelled() keeps it running when a job the caller needs failed or was
-    # skipped. Without a status function the job would inherit success() from
-    # the caller's needs and be skipped, which would pass the required check.
-    if: ${{ !cancelled() && github.repository_owner_id == '166522482' && (github.event_name == 'merge_group' || github.event_name == 'pull_request') }}
+    # always() keeps it running when a job the caller needs failed or was
+    # skipped, and when the run was cancelled before it started. Without it the
+    # job would inherit success() from the caller's needs, or skip on
+    # cancellation, and a skipped required check passes. A cancelled run fails
+    # in the first step instead.
+    if: ${{ always() && github.repository_owner_id == '166522482' && (github.event_name == 'merge_group' || github.event_name == 'pull_request') }}
     runs-on: ${{ github.event.repository.private && 'muppita-arc-lite' || 'ubuntu-24.04' }}
     timeout-minutes: 35
     steps:
+      - name: Fail a cancelled run
+        if: cancelled()
+        run: |
+          echo "::error title=sonarqube / pr-gate::The workflow run was cancelled, so the pull request was not analysed. Rerun it."
+          exit 1
       - name: Honour the kill switch and merge groups, and refuse other bases and forks
         id: decide
         env:
