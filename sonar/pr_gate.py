@@ -455,18 +455,42 @@ def index_entries(root, git=run_git):
 
 
 def check_tracked_tree(root, entries, git=run_git):
-    """Fail closed unless the only change to tracked files is the deletion of tracked symbolic links."""
-    status = git(["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=all",
-                  "--no-renames"], root)
-    if status.returncode != 0:
+    """Fail closed unless the only change to tracked files is the deletion of tracked symbolic links.
+
+    Compares contents, not cached file metadata, so a rewritten but identical file is not a change.
+    """
+    diff = git(["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                "--ignore-submodules=all"], root)
+    if diff.returncode != 0:
         raise Closed("cannot compare the checkout with the pull request head")
+    fields = diff.stdout.split(b"\0")
     changed = []
-    for record in filter(None, status.stdout.split(b"\0")):
-        path = os.fsdecode(record[3:])
-        if record[:2] != b" D" or entries.get(path) != SYMLINK:
+    for state, raw in zip(fields[0::2], fields[1::2]):
+        path = os.fsdecode(raw)
+        if state != b"D" or entries.get(path) != SYMLINK:
             changed.append(path)
     if changed:
         raise Closed(f"tracked files changed after checkout: {', '.join(sorted(changed)[:5])}")
+
+
+NEUTRAL_ATTRIBUTES = "* -text -ident -filter !working-tree-encoding !eol\n"
+
+
+def raw_checkout(workspace, git=run_git):
+    """Rewrite every tracked file as its committed bytes, whatever the PR's .gitattributes say.
+
+    A PR's attributes decide how checkout writes files (working-tree-encoding, ident, eol, filters),
+    so the scanned bytes could differ from the reviewed blobs. info/attributes takes precedence over
+    every .gitattributes file, and checkout-index then rewrites the tree from the index.
+    """
+    located = git(["rev-parse", "--git-path", "info/attributes"], workspace)
+    if located.returncode != 0:
+        raise Closed("cannot locate the checkout's attributes file")
+    target = Path(workspace, os.fsdecode(located.stdout.strip()))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(NEUTRAL_ATTRIBUTES, encoding=ASCII)
+    if git(["checkout-index", "--force", "--all"], workspace).returncode != 0:
+        raise Closed("cannot rewrite the pull request tree from its committed contents")
 
 
 def remove_symlinks(workspace):
@@ -523,6 +547,7 @@ def prepare(env, event, claims, git=run_git):
     settings, dropped = scanner_settings(base_properties(workspace, pr.base_sha, git))
     for key in dropped:
         print(f"Dropping {json.dumps(key)} from the base {PROPERTIES}: not in the pr-gate allowlist.")
+    raw_checkout(workspace, git)
     removed = remove_symlinks(workspace)
     if removed:
         print(f"Removed {removed} symbolic link(s) from the pull request tree before analysis.")

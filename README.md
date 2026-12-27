@@ -97,8 +97,15 @@ shows the gate status.
   is created with `O_CREAT|O_EXCL|O_NOFOLLOW`, so an existing file fails the
   check. A file at or under a path tracked at the PR head (`git ls-files`),
   anything under `.git`, and any file named `.gitignore`, `.gitattributes` or
-  `sonar-project.properties` fail the check. After placement, `git status`
-  must show no change to tracked files apart from the deleted symbolic links.
+  `sonar-project.properties` fail the check. After placement, a content diff
+  (`git diff --name-status`) must show no change to tracked files apart from
+  the deleted symbolic links.
+- The scanned bytes are the committed bytes. A PR's `.gitattributes` decides
+  how checkout writes files (`working-tree-encoding`, `ident`, `eol`, filters),
+  which could make the scanner misread or skip code. Before analysis the job
+  writes `* -text -ident -filter !working-tree-encoding !eol` to
+  `.git/info/attributes`, which outranks every `.gitattributes`, and rewrites
+  every tracked file from the index with `git checkout-index`.
 - SCM exclusions are off (`-Dsonar.scm.exclusions.disabled=true`). The
   scanner would otherwise skip files that `.gitignore` names, and a PR could
   add a `.gitignore` that hides its own code. Exclusions come only from the

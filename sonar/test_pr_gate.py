@@ -406,7 +406,7 @@ class Artifacts(unittest.TestCase):
 
     def test_place_artifacts_checks_the_tree_after_placing(self):
         def tampering_git(args, cwd):
-            if args[0] == "status":
+            if args[0] == "diff":
                 (self.root / "src" / "app.py").write_text("tampered\n")
             return pg.run_git(args, cwd)
 
@@ -478,6 +478,38 @@ class Artifacts(unittest.TestCase):
         self.assertTrue((self.root / "lib" / "a.py").exists())
         self.assertFalse(os.path.lexists(self.root / "up"))
         self.assertTrue(os.path.lexists(self.root / ".git" / "kept"))
+
+
+class RawCheckout(unittest.TestCase):
+    def test_pull_request_attributes_cannot_change_the_scanned_bytes(self):
+        source = 'def handler():\n    return 1\n'
+        attrs = '*.py working-tree-encoding=UTF-16 ident\n'
+        repo = Repository({}, {'.gitattributes': attrs})
+        self.addCleanup(repo.close)
+        path = Path(repo.path, 'app.py')
+        path.write_bytes(source.encode('utf-16'))
+        git(repo.path, 'add', 'app.py')
+        git(repo.path, 'commit', '-q', '-m', 'encoded')
+        blob = pg.run_git(['cat-file', 'blob', 'HEAD:app.py'], repo.path).stdout
+        self.assertEqual(blob, source.encode())
+        self.assertNotEqual(path.read_bytes(), blob)
+        pg.raw_checkout(repo.path)
+        self.assertEqual(path.read_bytes(), blob)
+        self.assertEqual(Path(repo.path, '.git', 'info', 'attributes').read_text(), pg.NEUTRAL_ATTRIBUTES)
+        pg.check_tracked_tree(repo.path, pg.index_entries(repo.path))
+
+    def test_failures_close_the_gate(self):
+        def unwritable(args, cwd):
+            code = 0 if args[0] == 'rev-parse' else 1
+            return subprocess.CompletedProcess(args, code, b'.git/info/attributes', b'')
+
+        def unlocatable(args, cwd):
+            return subprocess.CompletedProcess(args, 128, b'', b'')
+
+        with tempfile.TemporaryDirectory() as workspace:
+            for runner in (unwritable, unlocatable):
+                with self.subTest(runner=runner.__name__), self.assertRaises(pg.Closed):
+                    pg.raw_checkout(workspace, runner)
 
 
 class Prepare(unittest.TestCase):
