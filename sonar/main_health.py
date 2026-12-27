@@ -25,6 +25,7 @@ BROKER = "https://sonar-ci.sonarqube.svc.cluster.local:8443/gate"
 AUDIENCE = "rckt-sonar-ci"
 SHA = re.compile(r"[0-9a-f]{40}")
 QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/main/pr-(\d{1,10})-[0-9a-f]{40}")
+BEARER = "Bearer "
 TIMEOUT = 20
 MAX_PAGES = 30
 QUEUE_QUERY = """query($owner: String!, $name: String!) {
@@ -55,7 +56,7 @@ def broker_gate(env):
     try:
         oidc = urllib.request.Request(
             env["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=" + AUDIENCE,
-            headers={"Authorization": "Bearer " + env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]},
+            headers={"Authorization": BEARER + env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]},
         )
         ca = base64.b64decode(env["SONAR_CI_CA"], validate=True).decode()
         context = ssl.create_default_context(cadata=ca)
@@ -65,7 +66,7 @@ def broker_gate(env):
     if not isinstance(token, str) or not token:
         raise Closed("GitHub returned no OIDC token")
     print("::add-mask::" + token)
-    request = urllib.request.Request(BROKER, data=b"{}", headers={"Authorization": "Bearer " + token})
+    request = urllib.request.Request(BROKER, data=b"{}", headers={"Authorization": BEARER + token})
     gate = fetch(request, context)
     if not isinstance(gate, dict):
         raise Closed("broker returned no gate result")
@@ -76,7 +77,7 @@ class GitHub:
     def __init__(self, repository, token, api, graphql):
         self.repository = repository
         self.headers = {
-            "Authorization": "Bearer " + token,
+            "Authorization": BEARER + token,
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "rckt-sonar-main-health",
@@ -197,24 +198,32 @@ def maintainer(actor, github):
     return False, f"{login} (role {role or 'none'})"
 
 
-def approval(number, head, github):
-    """Return None when a maintainer other than the author approves head, else why not.
+def latest_decisions(reviews):
+    """Return {login: review} holding each reviewer's latest decisive review.
 
-    Each reviewer's latest decisive review counts (APPROVED, CHANGES_REQUESTED,
-    DISMISSED; comments and pending reviews don't change a decision). The
-    approval must name head in its server-recorded commit_id.
+    Decisive means APPROVED, CHANGES_REQUESTED or DISMISSED; comments and
+    pending reviews don't change a decision.
     """
-    pull_head, author = github.pull(number)
-    if pull_head != head:
-        raise Closed(f"#{number} head moved from {head} to {pull_head}")
     latest = {}
-    for review in sorted((r for r in github.reviews(number) if isinstance(r, dict)),
+    for review in sorted((r for r in reviews if isinstance(r, dict)),
                          key=lambda r: (r.get("submitted_at") or "", r.get("id") or 0)):
         login = (review.get("user") or {}).get("login")
         if isinstance(login, str) and review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             latest[login] = review
+    return latest
+
+
+def approval(number, head, github):
+    """Return None when a maintainer other than the author approves head, else why not.
+
+    Each reviewer's latest decisive review counts. The approval must name head
+    in its server-recorded commit_id.
+    """
+    pull_head, author = github.pull(number)
+    if pull_head != head:
+        raise Closed(f"#{number} head moved from {head} to {pull_head}")
     refused = []
-    for login, review in latest.items():
+    for login, review in latest_decisions(github.reviews(number)).items():
         if review["state"] != "APPROVED" or review.get("commit_id") != head:
             continue
         if login == author:
@@ -244,6 +253,27 @@ def exemption(number, head, github):
     return approval(number, head, github)
 
 
+def pull_request_target(event):
+    """Return (None, PR number, PR head sha) for a pull_request event into main, or fail closed."""
+    pull = event.get("pull_request") or {}
+    if (pull.get("base") or {}).get("ref") != "main" or not isinstance(pull.get("number"), int):
+        raise Closed("main-health only checks pull requests into main")
+    sha = (pull.get("head") or {}).get("sha")
+    if not SHA.fullmatch(sha or ""):
+        raise Closed("pull request event has no valid head sha")
+    return None, pull["number"], sha
+
+
+def merge_group_target(event):
+    """Return (merge-group head sha, head PR, None) for a merge group into main, or fail closed."""
+    group = event.get("merge_group") or {}
+    match = QUEUE_REF.fullmatch(group.get("head_ref") or "")
+    head = group.get("head_sha")
+    if group.get("base_ref") != "refs/heads/main" or not match or not SHA.fullmatch(head or ""):
+        raise Closed("main-health only checks merge groups for main")
+    return head, int(match[1]), None
+
+
 def target(event_name, event):
     """Return (merge-group head sha or None, head PR, PR head sha or None), or fail closed.
 
@@ -253,20 +283,9 @@ def target(event_name, event):
     if (event.get("repository") or {}).get("private") is not True:
         raise Closed("main-health needs a private repository: the broker serves only private repositories")
     if event_name == "pull_request":
-        pull = event.get("pull_request") or {}
-        if (pull.get("base") or {}).get("ref") != "main" or not isinstance(pull.get("number"), int):
-            raise Closed("main-health only checks pull requests into main")
-        sha = (pull.get("head") or {}).get("sha")
-        if not SHA.fullmatch(sha or ""):
-            raise Closed("pull request event has no valid head sha")
-        return None, pull["number"], sha
+        return pull_request_target(event)
     if event_name == "merge_group":
-        group = event.get("merge_group") or {}
-        match = QUEUE_REF.fullmatch(group.get("head_ref") or "")
-        head = group.get("head_sha")
-        if group.get("base_ref") != "refs/heads/main" or not match or not SHA.fullmatch(head or ""):
-            raise Closed("main-health only checks merge groups for main")
-        return head, int(match[1]), None
+        return merge_group_target(event)
     raise Closed(f"main-health does not support the {event_name} event")
 
 
@@ -319,7 +338,12 @@ def main(env=os.environ):
         print(f"::error title=sonarqube / main-health::Missing workflow context: {type(exc).__name__}")
         return 1
     passed, lines = evaluate(env.get("GITHUB_EVENT_NAME", ""), event, github, lambda: broker_gate(env), tracking)
-    kind = "notice" if passed and len(lines) == 1 else "warning" if passed else "error"
+    if not passed:
+        kind = "error"
+    elif len(lines) == 1:
+        kind = "notice"
+    else:
+        kind = "warning"
     print(f"::{kind} title=sonarqube / main-health::" + escape("\n".join(lines)))
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:

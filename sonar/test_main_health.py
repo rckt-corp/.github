@@ -145,6 +145,37 @@ class Gate(unittest.TestCase):
                                                          "base_ref": "refs/heads/main"}}
         self.assertFalse(run(green(), event=bad_queue, name="merge_group")[0])
 
+    def test_target_rejections(self):
+        ref = f"refs/heads/gh-readonly-queue/main/pr-9-{MAIN}"
+        group = {"head_ref": ref, "head_sha": HEAD, "base_ref": "refs/heads/main"}
+        rejected = (
+            ("pull_request", {"pull_request": PULL["pull_request"]}, "needs a private repository"),
+            ("pull_request", {"repository": {"private": "true"}, "pull_request": PULL["pull_request"]},
+             "needs a private repository"),
+            ("pull_request", {"repository": REPO}, "only checks pull requests into main"),
+            ("pull_request", {"repository": REPO, "pull_request": {"number": "7", "base": {"ref": "main"},
+                                                                   "head": {"sha": TIP}}},
+             "only checks pull requests into main"),
+            ("pull_request", {"repository": REPO, "pull_request": {"number": 7, "base": {"ref": "main"},
+                                                                   "head": {"sha": "short"}}},
+             "no valid head sha"),
+            ("merge_group", {"repository": REPO}, "only checks merge groups for main"),
+            ("merge_group", {"repository": REPO, "merge_group": {**group, "base_ref": "refs/heads/release"}},
+             "only checks merge groups for main"),
+            ("merge_group", {"repository": REPO, "merge_group": {**group, "head_sha": "short"}},
+             "only checks merge groups for main"),
+            ("merge_group", {"repository": REPO, "merge_group": {**group, "head_sha": None}},
+             "only checks merge groups for main"),
+            ("push", {"repository": REPO}, "does not support the push event"),
+        )
+        for name, event, why in rejected:
+            with self.subTest(name=name, event=event):
+                with self.assertRaises(mh.Closed) as raised:
+                    mh.target(name, event)
+                self.assertIn(why, str(raised.exception))
+        self.assertEqual(mh.target("pull_request", PULL), (None, 7, TIP))
+        self.assertEqual(mh.target("merge_group", {"repository": REPO, "merge_group": group}), (HEAD, 9, None))
+
 
 class Exemption(unittest.TestCase):
     def check(self, events, roles=None, labels=(mh.LABEL,), reviews=None, pull=(TIP, "author")):
@@ -218,6 +249,34 @@ class Exemption(unittest.TestCase):
         self.assertTrue(self.check([labelled("boss")], {"boss": "admin"}, reviews=later)[0])
         again = [reviewed("boss", state="CHANGES_REQUESTED", ident=1), reviewed("boss", ident=2)]
         self.assertTrue(self.check([labelled("boss")], {"boss": "admin"}, reviews=again)[0])
+
+    def test_approval_review_filtering_and_order(self):
+        # Malformed reviews and reviews without a login are ignored.
+        junk = ["x", None, {"state": "APPROVED", "commit_id": TIP, "user": {"login": None}},
+                {"state": "APPROVED", "commit_id": TIP}]
+        passed, lines = self.check([labelled("boss")], {"boss": "admin"}, reviews=junk)
+        self.assertFalse(passed)
+        self.assertTrue(lines[-1].endswith(f"#7 has no maintainer approval of its head {TIP}"))
+        self.assertTrue(self.check([labelled("boss")], {"boss": "admin"}, reviews=[*junk, reviewed("boss")])[0])
+        # Same timestamp: the higher id is the later decision.
+        tied = [{**reviewed("boss", ident=2), "submitted_at": "t"},
+                {**reviewed("boss", state="CHANGES_REQUESTED", ident=1), "submitted_at": "t"}]
+        self.assertTrue(self.check([labelled("boss")], {"boss": "admin"}, reviews=tied)[0])
+        tied[0]["id"], tied[1]["id"] = 1, 2
+        self.assertFalse(self.check([labelled("boss")], {"boss": "admin"}, reviews=tied)[0])
+        # A review with no submitted_at sorts first, so a later decision overrides it.
+        unsent = [reviewed("boss", state="CHANGES_REQUESTED", ident=2), {**reviewed("boss", ident=3),
+                                                                         "submitted_at": None}]
+        self.assertFalse(self.check([labelled("boss")], {"boss": "admin"}, reviews=unsent)[0])
+        # Every refused approver is listed, in review order.
+        many = [reviewed("author", ident=1), reviewed("dev", ident=2), reviewed("ops", commit=OLD, ident=3)]
+        passed, lines = self.check([labelled("boss")], {"boss": "admin", "dev": "write"}, reviews=many)
+        self.assertFalse(passed)
+        self.assertEqual(lines[-1], f"#7 has no maintainer approval of its head {TIP}"
+                                    " (approved by author (the author), dev (role write))")
+        # One maintainer approval suffices after refused ones.
+        self.assertTrue(self.check([labelled("boss")], {"boss": "admin", "dev": "write"},
+                                   reviews=[*many, reviewed("boss", ident=4)])[0])
 
     def test_maintainer_label_passes_while_red(self):
         for role in ("admin", "maintain"):
@@ -391,10 +450,12 @@ class Http(unittest.TestCase):
     def test_broker_failures(self):
         with self.assertRaises(mh.Closed):
             mh.broker_gate({})
+        env = self.env()
         for bodies in (({},), ({"value": "jwt"}, urllib.error.URLError("refused")), ({"value": "jwt"}, None)):
             with self.subTest(bodies=bodies), respond(*bodies)[0], patch("ssl.create_default_context"), \
-                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(mh.Closed):
-                mh.broker_gate(self.env())
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(mh.Closed):
+                    mh.broker_gate(env)
 
 
 class Main(unittest.TestCase):
@@ -427,6 +488,15 @@ class Main(unittest.TestCase):
         self.assertIn("%0A", out)
         self.assertNotIn("Tracking", out)
         self.assertIn("main quality gate is ERROR", (self.root / "summary.md").read_text())
+
+    def test_annotation_kind(self):
+        for passed, lines, kind, code in ((True, ["a"], "notice", 0), (True, ["a", "b"], "warning", 0),
+                                          (False, ["a"], "error", 1), (False, ["a", "b"], "error", 1)):
+            with self.subTest(kind=kind, lines=lines), \
+                    patch.object(mh, "evaluate", return_value=(passed, lines)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(mh.main(self.env), code)
+            self.assertTrue(out.getvalue().startswith(f"::{kind} title=sonarqube / main-health::a"))
 
     def test_missing_context_fails(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
