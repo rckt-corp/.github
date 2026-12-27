@@ -104,8 +104,11 @@ shows the gate status.
   how checkout writes files (`working-tree-encoding`, `ident`, `eol`, filters),
   which could make the scanner misread or skip code. Before analysis the job
   writes `* -text -ident -filter !working-tree-encoding !eol` to
-  `.git/info/attributes`, which outranks every `.gitattributes`, and rewrites
-  every tracked file from the index with `git checkout-index`.
+  `.git/info/attributes`, which outranks every `.gitattributes`, rebuilds the
+  index from `HEAD` with `git read-tree` (dropping the cached file metadata
+  that would make `checkout-index` skip files that look unchanged), rewrites
+  every tracked file with `git checkout-index`, and then hashes each regular
+  file and fails unless it matches its committed blob.
 - SCM exclusions are off (`-Dsonar.scm.exclusions.disabled=true`). The
   scanner would otherwise skip files that `.gitignore` names, and a PR could
   add a `.gitignore` that hides its own code. Exclusions come only from the

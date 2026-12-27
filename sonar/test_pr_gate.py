@@ -493,21 +493,46 @@ class RawCheckout(unittest.TestCase):
         blob = pg.run_git(['cat-file', 'blob', 'HEAD:app.py'], repo.path).stdout
         self.assertEqual(blob, source.encode())
         self.assertNotEqual(path.read_bytes(), blob)
+        # Make the converted file stat-clean, as it is straight after actions/checkout.
+        past = os.stat(path).st_mtime - 30
+        os.utime(path, (past, past))
+        git(repo.path, 'update-index', '-q', '--refresh')
+        self.assertEqual(git(repo.path, 'diff-files', '--name-only'), '')
         pg.raw_checkout(repo.path)
         self.assertEqual(path.read_bytes(), blob)
         self.assertEqual(Path(repo.path, '.git', 'info', 'attributes').read_text(), pg.NEUTRAL_ATTRIBUTES)
         pg.check_tracked_tree(repo.path, pg.index_entries(repo.path))
 
+    def test_bytes_that_differ_from_the_blob_close_the_gate(self):
+        repo = Repository({}, {'app.py': 'def ok():\n    return 1\n'})
+        self.addCleanup(repo.close)
+        pg.check_committed_bytes(repo.path)
+        Path(repo.path, 'app.py').write_text('def ok():\n    return 2\n')
+        with self.assertRaises(pg.Closed) as caught:
+            pg.check_committed_bytes(repo.path)
+        self.assertIn('app.py', str(caught.exception))
+        os.unlink(Path(repo.path, 'app.py'))
+        with self.assertRaises(pg.Closed):
+            pg.check_committed_bytes(repo.path)
+
+    def test_blob_ids_match_git_for_both_hash_lengths(self):
+        self.assertEqual(pg.blob_id(b'', 40), 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391')
+        self.assertEqual(pg.blob_id(b'', 64),
+                         '473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813')
+
     def test_failures_close_the_gate(self):
         def unwritable(args, cwd):
-            code = 0 if args[0] == 'rev-parse' else 1
+            code = 0 if args[0] in steps else 1
             return subprocess.CompletedProcess(args, code, b'.git/info/attributes', b'')
 
         def unlocatable(args, cwd):
             return subprocess.CompletedProcess(args, 128, b'', b'')
 
         with tempfile.TemporaryDirectory() as workspace:
-            for runner in (unwritable, unlocatable):
+            for steps in ({'rev-parse'}, {'rev-parse', 'read-tree'}, {'rev-parse', 'read-tree', 'checkout-index'}):
+                with self.subTest(steps=sorted(steps)), self.assertRaises(pg.Closed):
+                    pg.raw_checkout(workspace, unwritable)
+            for runner in (unlocatable,):
                 with self.subTest(runner=runner.__name__), self.assertRaises(pg.Closed):
                     pg.raw_checkout(workspace, runner)
 
