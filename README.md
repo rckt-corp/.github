@@ -4,6 +4,133 @@ Org profile for [rckt corp.](https://github.com/rckt-corp).
 
 [`profile/README.md`](profile/README.md) is shown on the organization page.
 
+## SonarQube PR gate (`sonarqube / pr-gate`)
+
+[`sonar-analysis.yml`](.github/workflows/sonar-analysis.yml) has two jobs.
+`analyze` publishes main after each push, unchanged. `pr-gate` analyses a pull
+request into main as a SonarQube pull request and fails when its quality gate
+fails. Its decision and parsing logic is in [`sonar/pr_gate.py`](sonar/pr_gate.py),
+which the workflow runs from its own revision (the OIDC claim
+`job_workflow_sha`), as main-health does.
+
+Callers name the job `sonarqube`, so the checks are `sonarqube / analyze` and
+`sonarqube / pr-gate`:
+
+```yaml
+name: SonarQube
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+permissions: {}
+jobs:
+  sonarqube:
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: rckt-corp/.github/.github/workflows/sonar-analysis.yml@<sha>
+    with:
+      artifact1: coverage # optional, as for analyze
+    secrets:
+      project_token: ${{ secrets.SONAR_MAIN_TOKEN }} # public repositories only
+```
+
+Don't add `if` to the caller job. GitHub counts a skipped required check as
+passing, and the queue needs `sonarqube / pr-gate` to report on merge groups.
+`needs` on a coverage job is fine.
+
+### What it does
+
+| Event | Result |
+| --- | --- |
+| `SONAR_PR_GATE` is `off` | Passes with a warning that names the switch. Nothing else runs. |
+| `merge_group` | Passes with a notice. The gate ran on the PR, and `sonarqube / main-health` guards the queue. No scan, no token. |
+| `pull_request` from a fork | Passes with a notice. Forks get no OIDC token. No scan, no broker call. |
+| `pull_request` into main, docs only | Passes with a notice. Same docs-only rule as `analyze` (`include_readme` applies), applied to the diff from the merge base of base and head to head. If the diff can't be computed, it scans. |
+| `pull_request` into main | Scans the PR head. The job fails unless the PR quality gate is `OK`. |
+| Any other event, or a pull request into another branch | The job is skipped. |
+
+The kill switch and the fork and merge-group decisions are made before any
+network call, checkout or token request. `pr_gate.py` re-checks them and
+fails closed if it disagrees.
+
+A scan passes `sonar.pullrequest.key` (the event's PR number, which must
+match the OIDC `ref` `refs/pull/<n>/merge`), `sonar.pullrequest.branch`
+(`github.head_ref`), `sonar.pullrequest.base` (`main`, checked in the event,
+the OIDC claims and `GITHUB_BASE_REF`), `sonar.scm.revision` (the PR head),
+`sonar.projectKey` and `sonar.qualitygate.wait=true` with a 900 second
+timeout. Private repositories get a pr-scope project token from the broker,
+revoked on exit. Public repositories use `project_token`. The step summary
+links `https://sonarqube.rckt.tech/dashboard?id=<key>&pullRequest=<n>` and
+shows the gate status.
+
+### Pull request code is data
+
+- The PR head is checked out without credentials, LFS or submodules, with
+  full history for the base comparison. git runs over it with hooks and
+  fsmonitor disabled, `--no-ext-diff` and `--no-textconv`, and no global or
+  system config.
+- Nothing from the checkout is executed or sourced. The scanner is the
+  checksum-verified binary that `analyze` uses.
+- Symbolic links in the PR tree are deleted before analysis.
+- Coverage artifacts (`artifactN`, `pathN`, `optional`) are downloaded to a
+  staging directory, then copied in as plain files. `pathN` must be relative,
+  inside the workspace and outside `.git`. Links are never followed.
+- A branch name containing `${` fails the check, because the scanner expands
+  placeholders.
+- The scanner gets only `PATH`, locale, `JAVA_HOME`, proxy variables, its
+  token and a fresh home, so no `SONAR_SCANNER_OPTS`,
+  `SONARQUBE_SCANNER_PARAMS`, `sonar.*` or OIDC value reaches it. Its output
+  can't issue workflow commands.
+
+### Scanner settings come from the base branch
+
+The scanner gets `-Dproject.settings=<file in $RUNNER_TEMP>`, so it never
+reads the PR's `sonar-project.properties`. That file holds the defaults
+`analyze` writes (`sonar.sources=.` and its exclusions), overridden by these
+keys from the base commit's `sonar-project.properties`
+(`git cat-file blob <base sha>:sonar-project.properties`):
+
+- `sonar.sources`, `sonar.tests`, `sonar.inclusions`, `sonar.exclusions`,
+  `sonar.test.inclusions`, `sonar.test.exclusions`,
+  `sonar.coverage.exclusions`, `sonar.cpd.exclusions`
+- `sonar.sourceEncoding`, `sonar.python.version`,
+  `sonar.typescript.tsconfigPath`, `sonar.typescript.tsconfigPaths`
+- `sonar.go.coverage.reportPaths`, `sonar.javascript.lcov.reportPaths`,
+  `sonar.typescript.lcov.reportPaths`, `sonar.python.coverage.reportPaths`,
+  `sonar.coverage.jacoco.xmlReportPaths`, `sonar.dart.lcov.reportPaths`
+
+These keys choose what is analysed and where coverage reports are. None names
+a host, token, project, executable or scanner switch. Every other key is
+dropped and logged, for example `sonar.projectKey`, `sonar.host.url`,
+`sonar.scm.disabled` and `sonar.typescript.node`. A PR that changes
+`sonar-project.properties` therefore can't widen its own exclusions. The
+change takes effect on PRs after it merges.
+
+### Failure modes (all fail closed)
+
+- Broker or SonarQube unreachable, a scanner error, or a gate timeout: fails.
+- The PR number, base or head branch disagree between the event, the OIDC
+  claims and the runner: fails.
+- The base commit is missing from the checkout, or the base
+  `sonar-project.properties` is malformed: fails.
+- A missing OIDC token (the caller didn't grant `id-token: write`): fails.
+
+### Kill switch and rollback
+
+Set the org variable `SONAR_PR_GATE` to `off`. Every `sonarqube / pr-gate` run
+then passes with a warning, before any network call, checkout or token. Any
+other value, or no value, means on. To roll back further, repin callers to an
+earlier revision, or remove `sonarqube / pr-gate` from the required checks
+before you delete a caller.
+
+The broker trusts only revisions in `workflow.sha`, so release a new revision
+as described under main health below.
+
 ## SonarQube main health (`sonarqube / main-health`)
 
 [`sonar-main-health.yml`](.github/workflows/sonar-main-health.yml) freezes
