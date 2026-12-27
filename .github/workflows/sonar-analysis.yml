@@ -171,3 +171,258 @@ jobs:
             "-Dsonar.host.url=$SONAR_HOST_URL" "-Dsonar.projectKey=$key" \
             "-Dsonar.scm.revision=$GITHUB_SHA" -Dsonar.qualitygate.wait=true \
             -Dsonar.qualitygate.timeout=900 "${args[@]}"
+  pr-gate:
+    # Callers name their job `sonarqube`, so this check is `sonarqube / pr-gate`.
+    # The pull request's tree is untrusted data: no PR code runs here, and the
+    # scanner settings come only from the base branch.
+    # Runs for every pull request and merge group: a skipped required check
+    # counts as passing, so unsupported cases fail in the decision step instead.
+    if: github.repository_owner_id == '166522482' && (github.event_name == 'merge_group' || github.event_name == 'pull_request')
+    runs-on: ${{ github.event.repository.private && 'muppita-arc-lite' || 'ubuntu-24.04' }}
+    timeout-minutes: 35
+    steps:
+      - name: Honour the kill switch and merge groups, and refuse other bases and forks
+        id: decide
+        env:
+          GATE_OFF: ${{ vars.SONAR_PR_GATE == 'off' }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          # Runs before any network call, checkout or token request.
+          # sonar/pr_gate.py (decide) re-checks the same decision.
+          if [[ "$GATE_OFF" == true ]]; then
+            kind=warning
+            message='SonarQube PR gate is disabled by the org variable SONAR_PR_GATE=off. Passing without analysis.'
+          elif [[ "$EVENT_NAME" == merge_group ]]; then
+            kind=notice
+            message='The PR-level gate ran on the pull request; sonarqube / main-health guards the merge queue. Passing without analysis.'
+          elif [[ "$EVENT_NAME" != pull_request || "$BASE_REF" != main ]]; then
+            kind=error
+            message="pr-gate only analyses pull requests into main; this pull request targets another branch."
+          elif [[ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
+            kind=error
+            message="Pull requests from forks can't be analysed: they get no OIDC token. A maintainer must push the commit to a branch in this repository and open the pull request from there."
+          else
+            echo "scan=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::$kind title=sonarqube / pr-gate::$message"
+          printf '### SonarQube pull request gate\n\n%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+          echo "scan=false" >> "$GITHUB_OUTPUT"
+          [[ "$kind" != error ]] || exit 1
+      - name: Check out the pull request as data
+        if: steps.decide.outputs.scan == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          lfs: false
+          submodules: false
+      - name: Cross-check the pull request and build scanner settings from the base branch
+        if: steps.decide.outputs.scan == 'true'
+        id: prepare
+        env:
+          SONAR_PR_GATE: ${{ vars.SONAR_PR_GATE }}
+          INCLUDE_README: ${{ inputs.include_readme }}
+          ARTIFACT1: ${{ inputs.artifact1 }}
+          PATH1: ${{ inputs.path1 }}
+          ARTIFACT2: ${{ inputs.artifact2 }}
+          PATH2: ${{ inputs.path2 }}
+          ARTIFACT3: ${{ inputs.artifact3 }}
+          PATH3: ${{ inputs.path3 }}
+          ARTIFACT4: ${{ inputs.artifact4 }}
+          PATH4: ${{ inputs.path4 }}
+        run: |
+          python3 -I - <<'PYTHON'
+          # Reusable workflows have no context for their own revision, but the
+          # OIDC token's job_workflow_sha names it. Run sonar/pr_gate.py from that
+          # same revision, which the broker also requires to be trusted. The copy
+          # kept for the placement step is checked against this digest there.
+          import base64, hashlib, json, os, re, urllib.request
+          request = urllib.request.Request(
+              os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=rckt-sonar-ci",
+              headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          with urllib.request.urlopen(request, timeout=20) as response:
+              oidc = json.loads(response.read())["value"]
+          print("::add-mask::" + oidc)
+          part = oidc.split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+          workflow, revision = claims["job_workflow_ref"], claims["job_workflow_sha"]
+          if not workflow.startswith("rckt-corp/.github/.github/workflows/sonar-analysis.yml@") \
+                  or not re.fullmatch(r"[0-9a-f]{40}", revision):
+              raise SystemExit("::error::Unexpected workflow identity " + workflow)
+          url = f"https://raw.githubusercontent.com/rckt-corp/.github/{revision}/sonar/pr_gate.py"
+          with urllib.request.urlopen(url, timeout=20) as response:
+              source = response.read()
+          directory = os.path.join(os.environ["RUNNER_TEMP"], "sonar-pr-gate-code")
+          os.mkdir(directory, 0o700)
+          script = os.path.join(directory, "pr_gate.py")
+          with open(script, "xb") as handle:
+              handle.write(source)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("script=" + script, file=out)
+              print("digest=" + hashlib.sha256(source).hexdigest(), file=out)
+          exec(compile(source, url, "exec"))
+          PYTHON
+      - name: Download coverage 1
+        if: steps.prepare.outputs.scan == 'true' && inputs.artifact1 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: ${{ inputs.optional }}
+        with:
+          name: ${{ inputs.artifact1 }}
+          path: ${{ runner.temp }}/sonar-pr-artifacts/1
+          run-id: ${{ inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download coverage 2
+        if: steps.prepare.outputs.scan == 'true' && inputs.artifact2 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: ${{ inputs.optional }}
+        with:
+          name: ${{ inputs.artifact2 }}
+          path: ${{ runner.temp }}/sonar-pr-artifacts/2
+          run-id: ${{ inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download coverage 3
+        if: steps.prepare.outputs.scan == 'true' && inputs.artifact3 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: ${{ inputs.optional }}
+        with:
+          name: ${{ inputs.artifact3 }}
+          path: ${{ runner.temp }}/sonar-pr-artifacts/3
+          run-id: ${{ inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download coverage 4
+        if: steps.prepare.outputs.scan == 'true' && inputs.artifact4 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: ${{ inputs.optional }}
+        with:
+          name: ${{ inputs.artifact4 }}
+          path: ${{ runner.temp }}/sonar-pr-artifacts/4
+          run-id: ${{ inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Place coverage artifacts as new untracked files outside .git and links
+        if: steps.prepare.outputs.scan == 'true'
+        env:
+          GATE: ${{ steps.prepare.outputs.script }}
+          DIGEST: ${{ steps.prepare.outputs.digest }}
+          STAGING: ${{ runner.temp }}/sonar-pr-artifacts
+          OPTIONAL: ${{ inputs.optional }}
+          ARTIFACT1: ${{ inputs.artifact1 }}
+          PATH1: ${{ inputs.path1 }}
+          ARTIFACT2: ${{ inputs.artifact2 }}
+          PATH2: ${{ inputs.path2 }}
+          ARTIFACT3: ${{ inputs.artifact3 }}
+          PATH3: ${{ inputs.path3 }}
+          ARTIFACT4: ${{ inputs.artifact4 }}
+          PATH4: ${{ inputs.path4 }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$DIGEST" "$GATE" | sha256sum --check --status
+          python3 -I "$GATE" place
+      - name: Install verified scanner
+        if: steps.prepare.outputs.scan == 'true'
+        id: scanner
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=x64; sha=62a200079f5ed38682e59ce5fb507f75b7a3c8dd672cfaf647be15a2406422cd ;;
+            aarch64) arch=aarch64; sha=7f6e2d95375765edcf02f370185f5d5976da55b3f8f3ef594d46f207abefb9d8 ;;
+            *) echo "::error::Unsupported scanner platform"; exit 1 ;;
+          esac
+          version=8.5.0.16571
+          archive="sonar-scanner-cli-$version-linux-$arch.zip"
+          directory="$(mktemp -d "$RUNNER_TEMP/sonar-cli.XXXXXX")"
+          cd "$directory"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 --output "$archive" \
+            "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/$archive"
+          printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status
+          unzip -q "$archive"
+          printf 'path=%s\n' "$directory/sonar-scanner-$version-linux-$arch/bin/sonar-scanner" >> "$GITHUB_OUTPUT"
+      - name: Analyse the pull request and wait for its quality gate
+        if: steps.prepare.outputs.scan == 'true'
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+          PROJECT_TOKEN: ${{ secrets.project_token }}
+          CA: ${{ vars.SONAR_CI_CA }}
+          SCANNER: ${{ steps.scanner.outputs.path }}
+          PROPERTIES: ${{ steps.prepare.outputs.properties }}
+          PR_NUMBER: ${{ steps.prepare.outputs.pr }}
+          PR_BASE: ${{ steps.prepare.outputs.base }}
+          HEAD_SHA: ${{ steps.prepare.outputs.head }}
+          PR_BRANCH: ${{ github.head_ref }}
+          SONAR_HOST_URL: https://sonarqube.rckt.tech
+        run: |
+          set -euo pipefail
+          # Written after the artifacts are placed and outside the checkout: the
+          # scanner never reads the pull request's own sonar-project.properties.
+          # SCM exclusions are off, so a .gitignore in the PR can't hide its own
+          # files; exclusions come only from the base-derived sonar.exclusions.
+          work="$(mktemp -d "$RUNNER_TEMP/sonar-pr-scan.XXXXXX")"
+          settings="$work/sonar-project.properties"
+          base64 -d <<<"$PROPERTIES" > "$settings"
+          mkdir "$work/home"
+          key="rckt-corp_${GITHUB_REPOSITORY#*/}"
+          if [[ "$PRIVATE" == true ]]; then
+            printf '%s' "$CA" | base64 -d > "$RUNNER_TEMP/ca.pem"
+            broker() {
+              local jwt
+              jwt=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=rckt-sonar-ci" | jq -er .value) || return 1
+              echo "::add-mask::$jwt" >&2
+              curl -fsS --max-time 60 --cacert "$RUNNER_TEMP/ca.pem" \
+                -H "Authorization: Bearer $jwt" --data '{}' \
+                "https://sonar-ci.sonarqube.svc.cluster.local:8443/$1"
+            }
+            response=$(broker issue)
+            PROJECT_TOKEN=$(jq -er .token <<<"$response")
+            echo "::add-mask::$PROJECT_TOKEN"
+            key=$(jq -er .project <<<"$response")
+            trap 'broker revoke >/dev/null' EXIT
+          fi
+          if [[ ! "$key" =~ ^[A-Za-z0-9_.:-]+$ ]]; then
+            echo "::error title=sonarqube / pr-gate::Unexpected SonarQube project key"
+            exit 1
+          fi
+          sonar_token="${PROJECT_TOKEN:?Missing project token}"
+          unset PROJECT_TOKEN
+          scanner="$SCANNER"
+          dashboard="$SONAR_HOST_URL/dashboard?id=$key&pullRequest=$PR_NUMBER"
+          args=("-Dsonar.host.url=$SONAR_HOST_URL" "-Dsonar.projectKey=$key"
+                "-Dproject.settings=$settings" "-Dsonar.projectBaseDir=$GITHUB_WORKSPACE"
+                "-Dsonar.scm.revision=$HEAD_SHA" "-Dsonar.pullrequest.key=$PR_NUMBER"
+                "-Dsonar.pullrequest.branch=$PR_BRANCH" "-Dsonar.pullrequest.base=$PR_BASE"
+                -Dsonar.scm.exclusions.disabled=true
+                -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=900)
+          # Scanner output can echo PR-controlled text: it must not issue workflow commands.
+          stop="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "::stop-commands::$stop"
+          set +e
+          (
+            # Only these variables reach the scanner, so no SONAR_SCANNER_OPTS,
+            # SONARQUBE_SCANNER_PARAMS, sonar.* or OIDC value can. git (blame)
+            # reads no system or global config and runs no hooks or fsmonitor.
+            keep=' PATH LANG LC_ALL JAVA_HOME http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY '
+            while IFS= read -r name; do
+              [[ "$keep" == *" $name "* ]] || unset "$name" 2>/dev/null || true
+            done < <(compgen -e)
+            export SONAR_TOKEN="$sonar_token" HOME="$work/home" SONAR_USER_HOME="$work/home/.sonar" \
+              SONAR_SCANNER_JAVA_OPTS=-Xmx1024m GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null \
+              GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false
+            exec "$scanner" "${args[@]}"
+          )
+          scanned=$?
+          set -e
+          echo "::$stop::"
+          status=$(curl -fsS --max-time 60 -G -H @- \
+            --data-urlencode "projectKey=$key" --data-urlencode "pullRequest=$PR_NUMBER" \
+            "$SONAR_HOST_URL/api/qualitygates/project_status" <<<"Authorization: Bearer $sonar_token" \
+            | jq -er .projectStatus.status) || status=UNKNOWN
+          printf '### [SonarQube pull request quality gate](%s)\n\nPull request #%s at %s: **%s**\n' \
+            "$dashboard" "$PR_NUMBER" "$HEAD_SHA" "$status" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$scanned" -ne 0 || "$status" != OK ]]; then
+            echo "::error title=sonarqube / pr-gate::Pull request quality gate is $status (scanner exit $scanned): $dashboard"
+            exit 1
+          fi
+          echo "::notice title=sonarqube / pr-gate::Pull request quality gate is OK: $dashboard"

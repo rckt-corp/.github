@@ -1,0 +1,639 @@
+"""Unit tests for the PR-gate decision, scope rule, properties handling and artifact placement.
+
+No network: the OIDC endpoint is a fake. Scope and base-settings tests use a
+real temporary git repository.
+"""
+import base64
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import pr_gate as pg
+
+REPO = "rckt-corp/app"
+ORIGINAL = "def ok():\n    return 1\n"
+WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "sonar-analysis.yml"
+
+
+def event(number=7, base="main", head_repo=REPO, head_ref="feature/x", head_sha="b" * 40, base_sha="a" * 40):
+    return {"pull_request": {"number": number,
+                             "base": {"ref": base, "sha": base_sha},
+                             "head": {"ref": head_ref, "sha": head_sha, "repo": {"full_name": head_repo}}}}
+
+
+def claims(number=7, **changes):
+    found = {"job_workflow_ref": pg.ANALYSIS + "refs/heads/main", "job_workflow_sha": "c" * 40,
+             "repository": REPO, "ref": f"refs/pull/{number}/merge", "event_name": "pull_request",
+             "base_ref": "main"}
+    found.update(changes)
+    return found
+
+
+def runner_env(**changes):
+    found = {"GITHUB_REPOSITORY": REPO, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main",
+             "GITHUB_HEAD_REF": "feature/x"}
+    found.update(changes)
+    return found
+
+
+def jwt(payload):
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    return f"header.{body}.signature"
+
+
+def git(cwd, *args):
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    result = subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+                             "-c", "commit.gpgsign=false", *args],
+                            cwd=cwd, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return result.stdout.decode().strip()
+
+
+class Repository:
+    """A temporary repository with a base commit on main and a PR head commit on a branch."""
+
+    def __init__(self, base_files, head_files):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = self.temp.name
+        git(self.path, "init", "-q", "-b", "main")
+        self.write(base_files)
+        git(self.path, "add", "-A")
+        git(self.path, "commit", "-q", "--allow-empty", "-m", "base")
+        self.base = git(self.path, "rev-parse", "HEAD")
+        git(self.path, "checkout", "-q", "-b", "feature/x")
+        self.write(head_files)
+        git(self.path, "add", "-A")
+        git(self.path, "commit", "-q", "--allow-empty", "-m", "head")
+        self.head = git(self.path, "rev-parse", "HEAD")
+
+    def write(self, files):
+        for name, content in files.items():
+            path = Path(self.path, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+
+    def close(self):
+        self.temp.cleanup()
+
+
+class Decide(unittest.TestCase):
+    def test_kill_switch_wins_over_everything(self):
+        for value in ("off", "OFF", "Off"):
+            action, message = pg.decide(value, "pull_request", event(head_repo="evil/app"), REPO)
+            self.assertEqual(action, "off")
+            self.assertIn("SONAR_PR_GATE=off", message)
+        self.assertEqual(pg.decide("off", "push", {}, REPO)[0], "off")
+
+    def test_any_other_switch_value_means_on(self):
+        for value in (None, "", "on", "false", " off", "disabled"):
+            self.assertEqual(pg.decide(value, "pull_request", event(), REPO)[0], "scan")
+
+    def test_merge_group_passes_without_scanning(self):
+        action, message = pg.decide(None, "merge_group", {"merge_group": {}}, REPO)
+        self.assertEqual(action, "queue")
+        self.assertIn("sonarqube / main-health", message)
+
+    def test_fork_fails_closed(self):
+        for head in ({"repo": {"full_name": "evil/app"}}, {"repo": None}, None):
+            pull = event()
+            pull["pull_request"]["head"] = head
+            with self.subTest(head=head), self.assertRaises(pg.Closed) as caught:
+                pg.decide(None, "pull_request", pull, REPO)
+            self.assertEqual(str(caught.exception), pg.FORK)
+        self.assertIn("no OIDC token", pg.FORK)
+        self.assertIn("maintainer must push the commit to a branch in this repository", pg.FORK)
+
+    def test_other_events_and_bases_fail_closed(self):
+        with self.assertRaises(pg.Closed):
+            pg.decide(None, "push", event(), REPO)
+        with self.assertRaises(pg.Closed):
+            pg.decide(None, "pull_request_target", event(), REPO)
+        for pull in (event(base="develop"), event(base="develop", head_repo="evil/app"), {}):
+            with self.subTest(pull=pull), self.assertRaises(pg.Closed) as caught:
+                pg.decide(None, "pull_request", pull, REPO)
+            self.assertEqual(str(caught.exception), pg.NOT_MAIN)
+
+
+class Scope(unittest.TestCase):
+    def test_docs_rule(self):
+        docs = [b"docs/guide.md", b"DOCS/a/b.RST", b"docs/x.txt", b"CHANGELOG.md", b"contributing.md",
+                b"CODE_OF_CONDUCT.md", b"SECURITY.md", b"LICENSE", b"license.txt", b"LICENSE.md"]
+        for path in docs:
+            self.assertFalse(pg.functional(path, False), path)
+        for path in (b"src/app.py", b"docs/conf.py", b"sub/README.md", b"README.rst", b"LICENSE.go"):
+            self.assertTrue(pg.functional(path, False), path)
+        self.assertFalse(pg.functional(b"README.md", False))
+        self.assertTrue(pg.functional(b"readme.MD", True))
+
+    def test_needs_scan(self):
+        self.assertTrue(pg.needs_scan(128, b"", False))
+        self.assertFalse(pg.needs_scan(0, b"", False))
+        self.assertFalse(pg.needs_scan(0, b"docs/a.md\0LICENSE\0", False))
+        self.assertTrue(pg.needs_scan(0, b"docs/a.md\0main.go\0", False))
+
+    def test_docs_only_pr_skips(self):
+        repo = Repository({"main.go": "package main\n"}, {"docs/guide.md": "# Guide\n", "README.md": "x\n"})
+        self.addCleanup(repo.close)
+        self.assertFalse(pg.scope(repo.path, repo.base, repo.head, False))
+        self.assertTrue(pg.scope(repo.path, repo.base, repo.head, True))
+
+    def test_code_pr_scans(self):
+        repo = Repository({"main.go": "package main\n"}, {"main.go": "package main\n\nfunc main() {}\n"})
+        self.addCleanup(repo.close)
+        self.assertTrue(pg.scope(repo.path, repo.base, repo.head, False))
+
+    def test_diff_is_against_the_merge_base(self):
+        repo = Repository({"main.go": "package main\n"}, {"docs/a.md": "a\n"})
+        self.addCleanup(repo.close)
+        git(repo.path, "checkout", "-q", "main")
+        Path(repo.path, "other.go").write_text("package main\n")
+        git(repo.path, "add", "-A")
+        git(repo.path, "commit", "-q", "-m", "main moved on")
+        moved = git(repo.path, "rev-parse", "HEAD")
+        self.assertFalse(pg.scope(repo.path, moved, repo.head, False))
+
+    def test_unknown_diff_scans(self):
+        repo = Repository({"a.md": "a"}, {"docs/a.md": "a"})
+        self.addCleanup(repo.close)
+        self.assertTrue(pg.scope(repo.path, "d" * 40, repo.head, False))
+
+    def test_pr_cannot_run_external_diff_or_textconv(self):
+        marker = Path(tempfile.mkdtemp(), "ran")
+        repo = Repository({"main.go": "package main\n"},
+                          {"docs/a.md": "a\n", ".gitattributes": "*.md diff=evil\n"})
+        self.addCleanup(repo.close)
+        command = f"touch {marker}"
+        git(repo.path, "config", "diff.evil.command", command)
+        git(repo.path, "config", "diff.evil.textconv", command)
+        git(repo.path, "config", "core.fsmonitor", command)
+        self.assertTrue(pg.scope(repo.path, repo.base, repo.head, False))
+        self.assertFalse(marker.exists())
+
+
+class Properties(unittest.TestCase):
+    def test_separators_comments_and_continuations(self):
+        text = ("# comment\n"
+                "! bang comment \\\n"
+                "sonar.sources=src\n"
+                "  sonar.tests : test\n"
+                "sonar.exclusions   a/**,\\\n"
+                "    b/**,\\\n"
+                "\t  c/**\n"
+                "sonar.cpd.exclusions\tgen/**\n"
+                "key\\ with\\:escapes = v\\u00e9\\tx\n"
+                "sonar.inclusions==x\n"
+                "sonar.sourceEncoding\n"
+                "\n"
+                "sonar.python.version=3.12\r\n"
+                "sonar.python.version=3.13\r"
+                "trailing=end\\")
+        found = pg.parse_properties(text)
+        self.assertEqual(found, {
+            "sonar.sources": "src",
+            "sonar.tests": "test",
+            "sonar.exclusions": "a/**,b/**,c/**",
+            "sonar.cpd.exclusions": "gen/**",
+            "key with:escapes": "v\u00e9\tx",
+            "sonar.inclusions": "=x",
+            "sonar.sourceEncoding": "",
+            "sonar.python.version": "3.13",
+            "trailing": "end",
+        })
+
+    def test_continuation_line_starting_with_hash_is_value(self):
+        self.assertEqual(pg.parse_properties("a=1,\\\n  #2\n"), {"a": "1,#2"})
+
+    def test_even_backslashes_do_not_continue(self):
+        self.assertEqual(pg.parse_properties("a=x\\\\\nb=y\n"), {"a": "x\\", "b": "y"})
+
+    def test_blank_line_ends_a_continuation(self):
+        self.assertEqual(pg.parse_properties("a=x\\\n\nb=y\n"), {"a": "x", "b": "y"})
+
+    def test_malformed_unicode_escape_fails_closed(self):
+        with self.assertRaises(pg.Closed):
+            pg.parse_properties("a=\\u12\n")
+
+    def test_allowlist_drops_dangerous_keys(self):
+        text = ("sonar.projectKey=other\nsonar.host.url=https://evil\nsonar.token=x\n"
+                "sonar.scm.disabled=true\nsonar.typescript.node=./node\nsonar.qualitygate.wait=false\n"
+                "sonar.sources=src\nsonar.go.coverage.reportPaths=go.out\n")
+        settings, dropped = pg.scanner_settings(text)
+        self.assertEqual(dropped, ["sonar.host.url", "sonar.projectKey", "sonar.qualitygate.wait",
+                                   "sonar.scm.disabled", "sonar.token", "sonar.typescript.node"])
+        self.assertEqual(settings["sonar.sources"], "src")
+        self.assertEqual(settings["sonar.go.coverage.reportPaths"], "go.out")
+        self.assertEqual(settings["sonar.exclusions"], pg.DEFAULTS["sonar.exclusions"])
+        self.assertFalse(set(settings) - pg.ALLOWED)
+
+    def test_no_base_file_means_defaults(self):
+        self.assertEqual(pg.scanner_settings(None), (pg.DEFAULTS, []))
+
+    def test_render_round_trips(self):
+        settings = {"sonar.sources": " lead,a b", "k e=y:#!": "x\\y\n\t\f\r=:#!", "u": "\u00e9\U0001f600\x01"}
+        rendered = pg.render(settings)
+        self.assertTrue(rendered.isascii())
+        self.assertEqual(pg.parse_properties(rendered), settings)
+
+    def test_base_file_comes_from_the_base_commit(self):
+        repo = Repository({"sonar-project.properties": "sonar.sources=src\nsonar.exclusions=gen/**\n"},
+                          {"sonar-project.properties": "sonar.sources=src\nsonar.exclusions=**/*\n"})
+        self.addCleanup(repo.close)
+        text = pg.base_properties(repo.path, repo.base)
+        self.assertEqual(pg.scanner_settings(text)[0]["sonar.exclusions"], "gen/**")
+
+    def test_missing_base_file_and_missing_base_commit(self):
+        repo = Repository({"a.go": "package a\n"}, {"sonar-project.properties": "sonar.exclusions=**/*\n"})
+        self.addCleanup(repo.close)
+        self.assertIsNone(pg.base_properties(repo.path, repo.base))
+        with self.assertRaises(pg.Closed):
+            pg.base_properties(repo.path, "d" * 40)
+
+    def test_base_file_must_be_a_regular_file(self):
+        repo = Repository({"target": "sonar.sources=.\n"}, {})
+        self.addCleanup(repo.close)
+        git(repo.path, "checkout", "-q", "main")
+        os.symlink("target", Path(repo.path, "sonar-project.properties"))
+        git(repo.path, "add", "-A")
+        git(repo.path, "commit", "-q", "-m", "link")
+        with self.assertRaises(pg.Closed):
+            pg.base_properties(repo.path, git(repo.path, "rev-parse", "HEAD"))
+
+
+class PullRequestParameters(unittest.TestCase):
+    def test_cross_checked_parameters(self):
+        found = pg.pull_request_parameters(event(), claims(), runner_env())
+        self.assertEqual(found, pg.PullRequest(7, "feature/x", "main", "a" * 40, "b" * 40))
+
+    def test_mismatches_fail_closed(self):
+        cases = [
+            (event(number=8), claims(), runner_env()),
+            (event(), claims(ref="refs/pull/7/head"), runner_env()),
+            (event(), claims(ref="refs/heads/main"), runner_env()),
+            (event(), claims(event_name="push"), runner_env()),
+            (event(), claims(base_ref="develop"), runner_env()),
+            (event(), claims(), runner_env(GITHUB_BASE_REF="develop")),
+            (event(base="develop"), claims(), runner_env()),
+            (event(), claims(), runner_env(GITHUB_HEAD_REF="other")),
+            (event(head_ref="a\nb"), claims(), runner_env(GITHUB_HEAD_REF="a\nb")),
+            (event(head_ref="x${env.SONAR_TOKEN}"), claims(), runner_env(GITHUB_HEAD_REF="x${env.SONAR_TOKEN}")),
+            (event(head_sha="nope"), claims(), runner_env()),
+            (event(base_sha=""), claims(), runner_env()),
+            ({"pull_request": {"number": "7"}}, claims(), runner_env()),
+        ]
+        for pull, oidc, env in cases:
+            with self.subTest(pull=pull, oidc=oidc, env=env), self.assertRaises(pg.Closed):
+                pg.pull_request_parameters(pull, oidc, env)
+
+    def test_identity(self):
+        pg.check_identity(claims(), REPO)
+        for bad in (claims(job_workflow_ref="rckt-corp/.github/.github/workflows/other.yml@x"),
+                    claims(job_workflow_sha="main"), claims(repository="rckt-corp/other")):
+            with self.assertRaises(pg.Closed):
+                pg.check_identity(bad, REPO)
+
+    def test_oidc_claims(self):
+        env = {"ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc/?x=1", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "t"}
+        seen = []
+
+        def fetch(request):
+            seen.append(request)
+            return {"value": jwt(claims())}
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pg.oidc_claims(env, fetch), claims())
+        self.assertTrue(seen[0].full_url.endswith("&audience=rckt-sonar-ci"))
+        self.assertTrue(out.getvalue().startswith("::add-mask::header."))
+        with self.assertRaises(pg.Closed):
+            pg.oidc_claims({}, fetch)
+        with self.assertRaises(pg.Closed):
+            pg.oidc_claims(env, lambda request: {})
+        with self.assertRaises(pg.Closed), contextlib.redirect_stdout(io.StringIO()):
+            pg.oidc_claims(env, lambda request: {"value": "not-a-jwt"})
+
+
+class Artifacts(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name, "workspace")
+        self.staging = Path(self.temp.name, "staging")
+        self.root.mkdir()
+        git(self.root, "init", "-q", "-b", "main")
+        (self.root / "src").mkdir()
+        (self.root / "src" / "app.py").write_text(ORIGINAL)
+        os.symlink("app.py", self.root / "src" / "alias.py")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "head")
+        self.env = {"GITHUB_WORKSPACE": str(self.root), "STAGING": str(self.staging)}
+
+    def stage(self, index, files):
+        for name, content in files.items():
+            path = self.staging / str(index) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+
+    def place_one(self, files, path="."):
+        shutil.rmtree(self.staging, ignore_errors=True)
+        self.stage(1, files)
+        with contextlib.redirect_stdout(io.StringIO()):
+            pg.place_artifacts({**self.env, "ARTIFACT1": "cov", "PATH1": path})
+
+    def test_artifact_cannot_replace_a_tracked_file(self):
+        for files, path in (({"src/app.py": "def ok():\n    return 2\n"}, "."),
+                            ({"app.py": "def ok():\n    return 2\n"}, "src")):
+            with self.subTest(files=files, path=path), self.assertRaises(pg.Closed) as caught:
+                self.place_one(files, path)
+            self.assertIn("tracked", str(caught.exception))
+            self.assertEqual((self.root / "src" / "app.py").read_text(), ORIGINAL)
+
+    def test_artifact_cannot_recreate_a_removed_tracked_link(self):
+        self.assertEqual(pg.remove_symlinks(str(self.root)), 1)
+        for files in ({"src/alias.py": "x = 1\n"}, {"src/alias.py/inner.py": "x = 1\n"}):
+            with self.subTest(files=files), self.assertRaises(pg.Closed):
+                self.place_one(files)
+            self.assertFalse(os.path.lexists(self.root / "src" / "alias.py"))
+
+    def test_artifact_cannot_overwrite_an_existing_file(self):
+        (self.root / "coverage.xml").write_text("first")
+        with self.assertRaises(pg.Closed) as caught:
+            self.place_one({"coverage.xml": "second"})
+        self.assertIn("already exists", str(caught.exception))
+        self.assertEqual((self.root / "coverage.xml").read_text(), "first")
+        self.stage(2, {"lcov.info": "a"})
+        self.stage(3, {"lcov.info": "b"})
+        with self.assertRaises(pg.Closed), contextlib.redirect_stdout(io.StringIO()):
+            pg.place_artifacts({**self.env, "ARTIFACT2": "a", "ARTIFACT3": "b"})
+        self.assertEqual((self.root / "lcov.info").read_text(), "a")
+
+    def test_copy_file_refuses_existing_files_and_links(self):
+        source = Path(self.temp.name, "source")
+        source.write_text("new")
+        os.symlink(Path(self.temp.name, "missing"), self.root / "dangling")
+        for existing in (self.root / "src" / "app.py", self.root / "dangling"):
+            with self.subTest(existing=existing), self.assertRaises(pg.Closed):
+                pg.copy_file(source, existing)
+        self.assertEqual((self.root / "src" / "app.py").read_text(), ORIGINAL)
+        self.assertFalse(Path(self.temp.name, "missing").exists())
+
+    def test_artifact_cannot_create_protected_names(self):
+        for name in (".gitignore", "sub/.gitattributes", "sonar-project.properties", "a/.GITIGNORE",
+                     ".git", "sub/.git"):
+            with self.subTest(name=name), self.assertRaises(pg.Closed):
+                self.place_one({name: "**/*\n"})
+            if name != ".git":
+                self.assertFalse(os.path.lexists(self.root / name))
+
+    def test_tracked_tree_check(self):
+        entries = pg.index_entries(self.root)
+        self.assertEqual(entries, {"src/app.py": b"100644", "src/alias.py": pg.SYMLINK})
+        pg.check_tracked_tree(self.root, entries)
+        os.unlink(self.root / "src" / "alias.py")
+        pg.check_tracked_tree(self.root, entries)
+        (self.root / "src" / "app.py").write_text("def ok():\n    return 2\n")
+        with self.assertRaises(pg.Closed) as caught:
+            pg.check_tracked_tree(self.root, entries)
+        self.assertIn("src/app.py", str(caught.exception))
+        os.unlink(self.root / "src" / "app.py")
+        with self.assertRaises(pg.Closed):
+            pg.check_tracked_tree(self.root, entries)
+
+    def test_place_artifacts_checks_the_tree_after_placing(self):
+        def tampering_git(args, cwd):
+            if args[0] == "diff":
+                (self.root / "src" / "app.py").write_text("tampered\n")
+            return pg.run_git(args, cwd)
+
+        self.stage(1, {"coverage.xml": "<x/>"})
+        with self.assertRaises(pg.Closed), contextlib.redirect_stdout(io.StringIO()):
+            pg.place_artifacts({**self.env, "ARTIFACT1": "cov"}, tampering_git)
+
+    def test_git_failures_fail_closed(self):
+        def failing_git(args, cwd):
+            return subprocess.CompletedProcess(args, 128, b"", b"fatal")
+
+        with self.assertRaises(pg.Closed):
+            pg.index_entries(self.root, failing_git)
+        with self.assertRaises(pg.Closed):
+            pg.check_tracked_tree(self.root, {}, failing_git)
+
+    def test_safe_parts(self):
+        self.assertEqual(pg.safe_parts("."), ())
+        self.assertEqual(pg.safe_parts("./a//b/"), ("a", "b"))
+        for bad in ("", "/abs", "../x", "a/../../x", ".git", "a/.GIT/hooks", "a\\b", "a\0b"):
+            with self.assertRaises(pg.Closed):
+                pg.safe_parts(bad)
+
+    def test_place_copies_into_the_workspace(self):
+        self.stage(1, {"coverage.xml": "<x/>", "sub/lcov.info": "TN:"})
+        self.stage(2, {"go.out": "mode: set"})
+        env = {"GITHUB_WORKSPACE": str(self.root), "STAGING": str(self.staging),
+               "ARTIFACT1": "cov", "PATH1": ".", "ARTIFACT2": "go", "PATH2": "tools/quality"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            pg.place_artifacts(env)
+        self.assertEqual((self.root / "coverage.xml").read_text(), "<x/>")
+        self.assertEqual((self.root / "sub" / "lcov.info").read_text(), "TN:")
+        self.assertEqual((self.root / "tools" / "quality" / "go.out").read_text(), "mode: set")
+
+    def test_place_never_writes_into_git_or_through_links(self):
+        self.stage(1, {".git/config": "[core]\nfsmonitor = evil\n"})
+        with self.assertRaises(pg.Closed):
+            pg.place(self.staging / "1", self.root, (), frozenset())
+        outside = Path(self.temp.name, "outside")
+        outside.mkdir()
+        os.symlink(outside, self.root / "link")
+        self.stage(2, {"link/x": "x"})
+        with self.assertRaises(pg.Closed):
+            pg.place(self.staging / "2", self.root, (), frozenset())
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertNotIn("evil", (self.root / ".git" / "config").read_text())
+
+    def test_place_skips_links_in_the_artifact(self):
+        self.stage(1, {"real": "r"})
+        os.symlink("/etc/passwd", self.staging / "1" / "leak")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pg.place(self.staging / "1", self.root, (), frozenset()), 1)
+        self.assertFalse((self.root / "leak").exists())
+
+    def test_missing_download(self):
+        env = {"GITHUB_WORKSPACE": str(self.root), "STAGING": str(self.staging), "ARTIFACT3": "cov"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            pg.place_artifacts({**env, "OPTIONAL": "true"})
+        with self.assertRaises(pg.Closed):
+            pg.place_artifacts(env)
+
+    def test_remove_symlinks(self):
+        (self.root / "lib").mkdir()
+        (self.root / "lib" / "a.py").write_text("a")
+        os.symlink("/proc/self/environ", self.root / "lib" / "env.py")
+        os.symlink(self.temp.name, self.root / "up")
+        os.symlink("x", self.root / ".git" / "kept")
+        self.assertEqual(pg.remove_symlinks(str(self.root)), 3)
+        self.assertTrue((self.root / "lib" / "a.py").exists())
+        self.assertFalse(os.path.lexists(self.root / "up"))
+        self.assertTrue(os.path.lexists(self.root / ".git" / "kept"))
+
+
+class RawCheckout(unittest.TestCase):
+    def test_pull_request_attributes_cannot_change_the_scanned_bytes(self):
+        source = 'def handler():\n    return 1\n'
+        attrs = '*.py working-tree-encoding=UTF-16 ident\n'
+        repo = Repository({}, {'.gitattributes': attrs})
+        self.addCleanup(repo.close)
+        path = Path(repo.path, 'app.py')
+        path.write_bytes(source.encode('utf-16'))
+        git(repo.path, 'add', 'app.py')
+        git(repo.path, 'commit', '-q', '-m', 'encoded')
+        blob = pg.run_git(['cat-file', 'blob', 'HEAD:app.py'], repo.path).stdout
+        self.assertEqual(blob, source.encode())
+        self.assertNotEqual(path.read_bytes(), blob)
+        pg.raw_checkout(repo.path)
+        self.assertEqual(path.read_bytes(), blob)
+        self.assertEqual(Path(repo.path, '.git', 'info', 'attributes').read_text(), pg.NEUTRAL_ATTRIBUTES)
+        pg.check_tracked_tree(repo.path, pg.index_entries(repo.path))
+
+    def test_failures_close_the_gate(self):
+        def unwritable(args, cwd):
+            code = 0 if args[0] == 'rev-parse' else 1
+            return subprocess.CompletedProcess(args, code, b'.git/info/attributes', b'')
+
+        def unlocatable(args, cwd):
+            return subprocess.CompletedProcess(args, 128, b'', b'')
+
+        with tempfile.TemporaryDirectory() as workspace:
+            for runner in (unwritable, unlocatable):
+                with self.subTest(runner=runner.__name__), self.assertRaises(pg.Closed):
+                    pg.raw_checkout(workspace, runner)
+
+
+class Prepare(unittest.TestCase):
+    def repository(self, base, head):
+        repo = Repository(base, head)
+        self.addCleanup(repo.close)
+        env = runner_env(GITHUB_WORKSPACE=repo.path)
+        return repo, env, event(base_sha=repo.base, head_sha=repo.head)
+
+    def test_scan_outputs(self):
+        repo, env, pull = self.repository(
+            {"sonar-project.properties": "sonar.sources=src\nsonar.host.url=https://evil\n"},
+            {"src/a.py": "a = 1\n", "sonar-project.properties": "sonar.exclusions=**/*\n"})
+        os.symlink("/etc/passwd", Path(repo.path, "src", "leak.py"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            found = pg.prepare(env, pull, claims())
+        self.assertEqual({k: found[k] for k in ("scan", "pr", "base", "head")},
+                         {"scan": "true", "pr": "7", "base": "main", "head": repo.head})
+        settings = pg.parse_properties(base64.b64decode(found["properties"]).decode())
+        self.assertEqual(settings["sonar.sources"], "src")
+        self.assertEqual(settings["sonar.exclusions"], pg.DEFAULTS["sonar.exclusions"])
+        self.assertNotIn("sonar.host.url", settings)
+        self.assertIn('Dropping "sonar.host.url"', out.getvalue())
+        self.assertFalse(os.path.lexists(Path(repo.path, "src", "leak.py")))
+
+    def test_docs_only_outputs(self):
+        repo, env, pull = self.repository({"a.go": "package a\n"}, {"docs/a.md": "a\n"})
+        summary = Path(repo.temp.name, "..", "summary-" + os.path.basename(repo.path)).resolve()
+        self.addCleanup(lambda: summary.unlink(missing_ok=True))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            found = pg.prepare({**env, "GITHUB_STEP_SUMMARY": str(summary)}, pull, claims())
+        self.assertEqual(found, {"scan": "false"})
+        self.assertIn("::notice title=sonarqube / pr-gate::Documentation only", out.getvalue())
+        self.assertIn("Documentation only", summary.read_text())
+
+    def test_checkout_must_be_the_head(self):
+        repo, env, pull = self.repository({"a.go": "package a\n"}, {"b.go": "package a\n"})
+        pull["pull_request"]["head"]["sha"] = repo.base
+        with self.assertRaises(pg.Closed):
+            pg.prepare(env, pull, claims())
+
+    def test_disagreeing_decision_fails_closed(self):
+        for env in (runner_env(SONAR_PR_GATE="off"), runner_env(GITHUB_EVENT_NAME="merge_group")):
+            with self.assertRaises(pg.Closed):
+                pg.prepare({**env, "GITHUB_WORKSPACE": "."}, event(), claims())
+        for pull in (event(head_repo="evil/app"), event(base="develop")):
+            with self.assertRaises(pg.Closed):
+                pg.prepare(runner_env(GITHUB_WORKSPACE="."), pull, claims())
+
+    def test_unsafe_artifact_path_fails_before_git(self):
+        def no_git(args, cwd):
+            raise AssertionError("git must not run")
+
+        env = runner_env(GITHUB_WORKSPACE=".", ARTIFACT1="cov", PATH1="../../etc")
+        with self.assertRaises(pg.Closed):
+            pg.prepare(env, event(), claims(), no_git)
+
+
+class Main(unittest.TestCase):
+    def test_main_writes_outputs_and_fails_closed(self):
+        repo = Repository({"a.go": "package a\n"}, {"b.go": "package a\n"})
+        self.addCleanup(repo.close)
+        folder = Path(repo.temp.name).parent / ("ctx-" + os.path.basename(repo.path))
+        folder.mkdir()
+        self.addCleanup(shutil.rmtree, folder)
+        event_path, output_path = folder / "event.json", folder / "output"
+        event_path.write_text(json.dumps(event(base_sha=repo.base, head_sha=repo.head)))
+        env = runner_env(GITHUB_WORKSPACE=repo.path, GITHUB_EVENT_PATH=str(event_path),
+                         GITHUB_OUTPUT=str(output_path))
+        original = pg.oidc_claims
+        pg.oidc_claims = lambda env: claims()
+        self.addCleanup(setattr, pg, "oidc_claims", original)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pg.main(["pr_gate.py"], env), 0)
+        self.assertIn("scan=true\n", output_path.read_text())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pg.main(["pr_gate.py", "prepare"], {**env, "GITHUB_HEAD_REF": "other"}), 1)
+        self.assertTrue(out.getvalue().startswith("::error title=sonarqube / pr-gate::SonarQube PR gate failed"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pg.main(["pr_gate.py", "place"], {}), 1)
+
+
+class Workflow(unittest.TestCase):
+    """The PR gate must apply the same defaults and docs-only rule as the analyze job."""
+
+    def setUp(self):
+        self.text = WORKFLOW.read_text()
+
+    def test_defaults_match_analyze(self):
+        block = re.search(r"<<'PROPERTIES'\n(.*?)\n\s*PROPERTIES\n", self.text, re.S)[1]
+        parsed = pg.parse_properties("\n".join(line.strip() for line in block.splitlines()))
+        self.assertEqual(parsed, pg.DEFAULTS)
+
+    def test_docs_rule_matches_analyze(self):
+        pattern = re.search(r'return not re\.fullmatch\(rb"(.*?)", path\)', self.text)[1]
+        self.assertEqual(pattern.encode(), pg.DOCS.pattern)
+
+    def pr_gate(self):
+        return self.text[self.text.index("\n  pr-gate:\n"):]
+
+    def decision_step(self):
+        job = self.pr_gate()
+        return job[:job.index("      - name: Check out the pull request as data")]
+
+    def test_pr_gate_runs_for_every_pull_request_and_merge_group(self):
+        condition = re.search(r"\n    if: (.*)\n", self.pr_gate())[1]
+        self.assertEqual(condition, "github.repository_owner_id == '166522482' && "
+                                    "(github.event_name == 'merge_group' || github.event_name == 'pull_request')")
+
+    def test_decision_step_fails_other_bases_and_forks(self):
+        step = self.decision_step()
+        self.assertIn('"$EVENT_NAME" != pull_request || "$BASE_REF" != main', step)
+        self.assertIn('"$HEAD_REPO" != "$GITHUB_REPOSITORY"', step)
+        for message in (pg.NOT_MAIN, pg.FORK):
+            self.assertIn(f'kind=error\n            message="{message}"', step)
+        self.assertIn('[[ "$kind" != error ]] || exit 1', step)
+        self.assertNotIn("curl", step)
+        self.assertNotIn("ACTIONS_ID_TOKEN", step)
+
+    def test_scanner_ignores_scm_exclusions(self):
+        job = self.pr_gate()
+        start = job.index("args=(")
+        self.assertIn("-Dsonar.scm.exclusions.disabled=true", job[start:job.index(")", start)].split())
+
+
+if __name__ == "__main__":
+    unittest.main()
