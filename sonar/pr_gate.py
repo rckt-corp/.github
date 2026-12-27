@@ -13,6 +13,7 @@ Modes:
            following links or writing into .git.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -473,6 +474,8 @@ def check_tracked_tree(root, entries, git=run_git):
         raise Closed(f"tracked files changed after checkout: {', '.join(sorted(changed)[:5])}")
 
 
+REGULAR_MODES = frozenset({b"100644", b"100755"})
+SHA256_HEX = 64
 NEUTRAL_ATTRIBUTES = "* -text -ident -filter !working-tree-encoding !eol\n"
 
 
@@ -481,7 +484,9 @@ def raw_checkout(workspace, git=run_git):
 
     A PR's attributes decide how checkout writes files (working-tree-encoding, ident, eol, filters),
     so the scanned bytes could differ from the reviewed blobs. info/attributes takes precedence over
-    every .gitattributes file, and checkout-index then rewrites the tree from the index.
+    every .gitattributes file. read-tree drops the index's cached file metadata, so checkout-index
+    rewrites every entry rather than skipping the ones that look unchanged. Each regular file is
+    then hashed and compared with its blob, failing closed on any difference.
     """
     located = git(["rev-parse", "--git-path", "info/attributes"], workspace)
     if located.returncode != 0:
@@ -489,8 +494,36 @@ def raw_checkout(workspace, git=run_git):
     target = Path(workspace, os.fsdecode(located.stdout.strip()))
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(NEUTRAL_ATTRIBUTES, encoding=ASCII)
-    if git(["checkout-index", "--force", "--all"], workspace).returncode != 0:
+    if git(["read-tree", "HEAD"], workspace).returncode != 0:
+        raise Closed("cannot reset the index to the pull request head")
+    if git(["checkout-index", "-f", "-a"], workspace).returncode != 0:
         raise Closed("cannot rewrite the pull request tree from its committed contents")
+    check_committed_bytes(workspace, git)
+
+
+def blob_id(data, length):
+    """Return the git blob id of data for a repository whose object ids have this many hex digits."""
+    digest = hashlib.sha256 if length == SHA256_HEX else hashlib.sha1
+    return digest(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def check_committed_bytes(workspace, git=run_git):
+    """Fail closed unless every tracked regular file holds exactly its committed blob."""
+    listing = git(["ls-files", "--stage", "-z"], workspace)
+    if listing.returncode != 0:
+        raise Closed("cannot list the files tracked by the pull request")
+    differing = []
+    for record in filter(None, listing.stdout.split(b"\0")):
+        meta, _, raw = record.partition(b"\t")
+        mode, blob = meta.split(b" ")[:2]
+        if mode not in REGULAR_MODES:
+            continue
+        path = Path(workspace, os.fsdecode(raw))
+        expected = blob.decode(ASCII)
+        if path.is_symlink() or not path.is_file() or blob_id(path.read_bytes(), len(expected)) != expected:
+            differing.append(os.fsdecode(raw))
+    if differing:
+        raise Closed(f"checked-out bytes differ from the committed blobs: {', '.join(sorted(differing)[:5])}")
 
 
 def remove_symlinks(workspace):
