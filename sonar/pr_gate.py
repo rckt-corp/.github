@@ -242,7 +242,7 @@ def split_entry(line):
 
 def parse_properties(text):
     """Return {key: value}. A repeated key keeps its last value, as Java does."""
-    return dict(split_entry(line) for line in logical_lines(text))
+    return dict(map(split_entry, logical_lines(text)))
 
 
 def allowlisted(properties):
@@ -503,8 +503,11 @@ def raw_checkout(workspace, git=run_git):
 
 def blob_id(data, length):
     """Return the git blob id of data for a repository whose object ids have this many hex digits."""
-    digest = hashlib.sha256 if length == SHA256_HEX else hashlib.sha1
-    return digest(b"blob %d\0" % len(data) + data).hexdigest()
+    blob = b"blob %d\0" % len(data) + data
+    if length == SHA256_HEX:
+        return hashlib.sha256(blob).hexdigest()
+    # git object ids are SHA-1 here: this names a blob, it does not protect anything.
+    return hashlib.sha1(blob, usedforsecurity=False).hexdigest()
 
 
 def check_committed_bytes(workspace, git=run_git):
