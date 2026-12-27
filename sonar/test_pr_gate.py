@@ -111,10 +111,11 @@ class Decide(unittest.TestCase):
         self.assertIn("maintainer must push the commit to a branch in this repository", pg.FORK)
 
     def test_other_events_and_bases_fail_closed(self):
+        pull = event()
         with self.assertRaises(pg.Closed):
-            pg.decide(None, "push", event(), REPO)
+            pg.decide(None, "push", pull, REPO)
         with self.assertRaises(pg.Closed):
-            pg.decide(None, "pull_request_target", event(), REPO)
+            pg.decide(None, "pull_request_target", pull, REPO)
         for pull in (event(base="develop"), event(base="develop", head_repo="evil/app"), {}):
             with self.subTest(pull=pull), self.assertRaises(pg.Closed) as caught:
                 pg.decide(None, "pull_request", pull, REPO)
@@ -262,8 +263,9 @@ class Properties(unittest.TestCase):
         os.symlink("target", Path(repo.path, "sonar-project.properties"))
         git(repo.path, "add", "-A")
         git(repo.path, "commit", "-q", "-m", "link")
+        head = git(repo.path, "rev-parse", "HEAD")
         with self.assertRaises(pg.Closed):
-            pg.base_properties(repo.path, git(repo.path, "rev-parse", "HEAD"))
+            pg.base_properties(repo.path, head)
 
 
 class PullRequestParameters(unittest.TestCase):
@@ -573,24 +575,28 @@ class Prepare(unittest.TestCase):
     def test_checkout_must_be_the_head(self):
         repo, env, pull = self.repository({"a.go": "package a\n"}, {"b.go": "package a\n"})
         pull["pull_request"]["head"]["sha"] = repo.base
+        oidc = claims()
         with self.assertRaises(pg.Closed):
-            pg.prepare(env, pull, claims())
+            pg.prepare(env, pull, oidc)
 
     def test_disagreeing_decision_fails_closed(self):
         for env in (runner_env(SONAR_PR_GATE="off"), runner_env(GITHUB_EVENT_NAME="merge_group")):
+            local, pull, oidc = {**env, "GITHUB_WORKSPACE": "."}, event(), claims()
             with self.assertRaises(pg.Closed):
-                pg.prepare({**env, "GITHUB_WORKSPACE": "."}, event(), claims())
+                pg.prepare(local, pull, oidc)
         for pull in (event(head_repo="evil/app"), event(base="develop")):
+            env, oidc = runner_env(GITHUB_WORKSPACE="."), claims()
             with self.assertRaises(pg.Closed):
-                pg.prepare(runner_env(GITHUB_WORKSPACE="."), pull, claims())
+                pg.prepare(env, pull, oidc)
 
     def test_unsafe_artifact_path_fails_before_git(self):
         def no_git(args, cwd):
             raise AssertionError("git must not run")
 
         env = runner_env(GITHUB_WORKSPACE=".", ARTIFACT1="cov", PATH1="../../etc")
+        pull, oidc = event(), claims()
         with self.assertRaises(pg.Closed):
-            pg.prepare(env, event(), claims(), no_git)
+            pg.prepare(env, pull, oidc, no_git)
 
 
 class Main(unittest.TestCase):
@@ -641,8 +647,8 @@ class Workflow(unittest.TestCase):
 
     def test_pr_gate_runs_for_every_pull_request_and_merge_group(self):
         condition = re.search(r"\n    if: (.*)\n", self.pr_gate())[1]
-        self.assertEqual(condition, "github.repository_owner_id == '166522482' && "
-                                    "(github.event_name == 'merge_group' || github.event_name == 'pull_request')")
+        self.assertEqual(condition, "${{ always() && github.repository_owner_id == '166522482' && "
+                                    "(github.event_name == 'merge_group' || github.event_name == 'pull_request') }}")
 
     def test_decision_step_fails_other_bases_and_forks(self):
         step = self.decision_step()
