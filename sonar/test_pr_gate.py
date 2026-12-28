@@ -809,6 +809,26 @@ class Workflow(unittest.TestCase):
         start = job.index("args=(")
         self.assertIn("-Dsonar.scm.exclusions.disabled=true", job[start:job.index(")", start)].split())
 
+    def test_node_is_found_outside_the_checkout(self):
+        job = self.pr_gate()
+        start = job.index('node="$(')
+        step = job[start:job.index("\n", job.index("args+=(", start))]
+        with tempfile.TemporaryDirectory() as directory:
+            checkout, tools = Path(directory, "checkout"), Path(directory, "tools")
+            checkout.mkdir()
+            tools.mkdir()
+            shim = tools / "node"
+            # Like mise's shim: it refuses to run below an untrusted config.
+            for answer, expected in (('[ "$PWD" = / ] && echo /opt/node/bin/node', "-Dsonar.nodejs.executable=/opt/node/bin/node\n"),
+                                     ("exit 1", "\n"), ("echo node", "\n")):
+                shim.write_text(f"#!/bin/sh\n{answer}\n")
+                shim.chmod(0o755)
+                with self.subTest(answer=answer):
+                    result = subprocess.run(
+                        ["bash", "-c", f"set -euo pipefail\nargs=()\n{step}\necho \"${{args[*]-}}\""],
+                        cwd=checkout, env={"PATH": f"{tools}:/usr/bin:/bin"}, capture_output=True, text=True, check=True)
+                    self.assertEqual(result.stdout, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
