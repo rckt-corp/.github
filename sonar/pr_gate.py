@@ -88,14 +88,20 @@ FORK = ("Pull requests from forks can't be analysed: they get no OIDC token. A m
 # An artifact may not create these anywhere: they change what git or the scanner reads.
 PROTECTED = frozenset({".gitignore", ".gitattributes", PROPERTIES})
 SYMLINK = b"120000"
-# A path with one of these isn't an exact scanner pattern, or could expand to another setting.
-INEXACT = re.compile(r"[*?,\"\\$\x00-\x1f\x7f]")
+# The only names passed to the scanner as exact patterns: letters, digits and this punctuation, without
+# "/" , "=", "&", "#", "'" or a space in front. The scanner gives other names a meaning of their own (file:x, {b64}x)
+# or matches them with nothing (:x, 1:x), and a file it doesn't match is silently left out of the scan.
+EXACT = re.compile(r"[\w.()\[\]@+-](?:[\w.()\[\]@+/=&#' -]*[\w.()\[\]@+/=&#'-])?")
 UNREADABLE = re.compile(r"[\"\\$\x00-\x1f\x7f]")
 WILDCARDS = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
 # An inclusion that matches no file, for a PR that changes only the other kind.
 NOTHING = "no-changed-file-of-this-kind"
-# The settings travel in one environment variable, which Linux limits to 128 KiB.
-MAX_PATTERNS = 24_000
+# The scanner finds a Go file's import path, which Go coverage uses, only through an indexed go.mod.
+GO_MODULES = "**/go.mod"
+# The encoded settings travel in one environment variable, which Linux limits to 128 KiB.
+MAX_ENCODED = 120_000
+# The branch the scanner itself compares with (sonar.pullrequest.base).
+BASE_REF = f"refs/remotes/origin/{BASE}"
 GIT_DIR = ".git"
 
 
@@ -168,10 +174,15 @@ def run_git(args, cwd):
 
 
 def pull_request_diff(workspace, base_sha, head, git, *options):
-    """Return (return code, `-z` path list) for the PR diff: the merge base of base and head, against head."""
-    merge_base = git(["merge-base", base_sha, head], workspace)
-    found = ascii_text(merge_base.stdout)
-    if merge_base.returncode != 0 or not SHA.fullmatch(found):
+    """Return (return code, `-z` path list) for the PR diff: the merge base of base and head, against head.
+
+    The scanner compares with the fetched base branch, which can be newer than
+    the event's base commit. The diff is unknown unless both give the same,
+    single merge base: otherwise it could miss a file the scanner calls changed.
+    """
+    bases = [git(["merge-base", "--all", base, head], workspace) for base in (base_sha, BASE_REF)]
+    found = ascii_text(bases[0].stdout)
+    if any(base.returncode != 0 or ascii_text(base.stdout) != found for base in bases) or not SHA.fullmatch(found):
         return 1, b""
     diff = git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", *options,
                 found, head, "--"], workspace)
@@ -194,9 +205,7 @@ def changed_files(workspace, base_sha, head, git=run_git):
         names = [raw.decode(UTF8) for raw in stdout.split(b"\0") if raw]
     except UnicodeDecodeError:
         return None
-    if any(INEXACT.search(name) or name != name.strip() or name.startswith("file:") for name in names):
-        return None
-    return names
+    return names if all(EXACT.fullmatch(name) for name in names) else None
 
 
 def pattern_regex(pattern):
@@ -210,11 +219,19 @@ def pattern_regex(pattern):
 def matching(names, patterns):
     """Return the names any of the comma-separated patterns match, or None when they can't be read safely."""
     found = [pattern.strip() for pattern in patterns.split(",")]
-    if any(not pattern or pattern.endswith("/") or UNREADABLE.search(pattern) or pattern.startswith("file:")
-           for pattern in found):
+    if any(not pattern or pattern.endswith("/") or UNREADABLE.search(pattern) or pattern.startswith("{")
+           or pattern.lower().startswith("file:") for pattern in found):
         return None
     regexes = [pattern_regex(pattern) for pattern in found]
     return [name for name in names if any(regex.fullmatch(name) for regex in regexes)]
+
+
+def below(names, roots):
+    """Return the names in any of the comma-separated directories (or files), or None when they can't be read."""
+    found = [root.strip().removeprefix("./").rstrip("/") for root in roots.split(",")]
+    if any(not root or not EXACT.fullmatch(root) or ".." in root.split("/") for root in found):
+        return None
+    return [name for name in names if any(root in (".", name) or name.startswith(root + "/") for root in found)]
 
 
 def narrow(settings, names):
@@ -222,21 +239,27 @@ def narrow(settings, names):
 
     The base branch's own inclusions still apply: a file must be named and match
     them. Exclusions are separate settings and still win.
+
+    The scanner also treats every test inclusion as an exclusion for sources, so
+    a changed source file named there would not be analysed at all. Only files
+    that are tests on the base branch may be listed as test inclusions.
     """
     narrowed = dict(settings)
-    for key, needed in (("sonar.inclusions", True), ("sonar.test.inclusions", "sonar.tests" in settings)):
-        if key in settings:
-            kept = matching(names, settings[key])
-            if kept is None:
-                return None
-        elif needed:
-            kept = names
-        else:
-            continue
-        narrowed[key] = ",".join(kept) or NOTHING
-        if len(narrowed[key]) > MAX_PATTERNS:
+    if "sonar.inclusions" in settings:
+        sources = matching(names, settings["sonar.inclusions"])
+    else:
+        sources = names + [GO_MODULES] * any(name.endswith(".go") for name in names)
+    if sources is None:
+        return None
+    narrowed["sonar.inclusions"] = ",".join(sources) or NOTHING
+    if "sonar.tests" in settings or "sonar.test.inclusions" in settings:
+        tests = below(names, settings.get("sonar.tests", "."))
+        if tests is not None and "sonar.test.inclusions" in settings:
+            tests = matching(tests, settings["sonar.test.inclusions"])
+        if tests is None:
             return None
-    return narrowed
+        narrowed["sonar.test.inclusions"] = ",".join(tests) or NOTHING
+    return narrowed if len(encoded(narrowed)) <= MAX_ENCODED else None
 
 
 # sonar-project.properties ------------------------------------------------------------------------
@@ -341,6 +364,11 @@ def escape(text, key):
         else:
             out.append(surrogates(char))
     return "".join(out)
+
+
+def encoded(settings):
+    """Return the settings as the base64 text the scan step decodes."""
+    return base64.b64encode(render(settings).encode(ASCII)).decode(ASCII)
 
 
 def render(settings):
@@ -669,8 +697,7 @@ def prepare(env, event, claims, git=run_git):
     removed = remove_symlinks(workspace)
     if removed:
         print(f"Removed {removed} symbolic link(s) from the pull request tree before analysis.")
-    encoded = base64.b64encode(render(settings).encode(ASCII)).decode(ASCII)
-    return {"scan": "true", "pr": str(pr.number), "base": pr.base, "head": pr.head, "properties": encoded}
+    return {"scan": "true", "pr": str(pr.number), "base": pr.base, "head": pr.head, "properties": encoded(settings)}
 
 
 def place_artifacts(env, git=run_git):
