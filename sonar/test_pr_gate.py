@@ -178,6 +178,76 @@ class Scope(unittest.TestCase):
         self.assertFalse(marker.exists())
 
 
+class ChangedFiles(unittest.TestCase):
+    def changed(self, base, head):
+        repo = Repository(base, head)
+        self.addCleanup(repo.close)
+        return pg.changed_files(repo.path, repo.base, repo.head)
+
+    def test_lists_only_added_and_changed_files(self):
+        self.assertEqual(self.changed({"a.go": "package a\n", "b.go": "package b\n"},
+                                      {"a.go": "package a\n\n", "new dir/c é.go": "package c\n"}),
+                         ["a.go", "new dir/c é.go"])
+
+    def test_deleted_files_are_not_listed(self):
+        repo = Repository({"a.go": "package a\n"}, {"b.go": "package b\n"})
+        self.addCleanup(repo.close)
+        git(repo.path, "rm", "-q", "a.go")
+        git(repo.path, "commit", "-q", "-m", "delete")
+        self.assertEqual(pg.changed_files(repo.path, repo.base, git(repo.path, "rev-parse", "HEAD")), ["b.go"])
+
+    def test_names_that_are_not_exact_patterns_give_none(self):
+        for name in ("a*.go", "a?.go", "a,b.go", 'a".go', "${sonar.token}.go", " a.go", "file:a.go"):
+            with self.subTest(name=name):
+                self.assertIsNone(self.changed({"x.go": "x"}, {name: "y", "x.go": "z"}))
+
+    def test_unknown_diff_gives_none(self):
+        repo = Repository({"a.go": "a"}, {"a.go": "b"})
+        self.addCleanup(repo.close)
+        self.assertIsNone(pg.changed_files(repo.path, "d" * 40, repo.head))
+
+    def test_undecodable_names_give_none(self):
+        def latin1(args, cwd):
+            return subprocess.CompletedProcess(args, 0, b"a" * 40 if args[0] == "merge-base" else b"\xe9.go\0", b"")
+
+        self.assertIsNone(pg.changed_files("/unused", "a" * 40, "b" * 40, latin1))
+
+
+class Narrow(unittest.TestCase):
+    def test_sources_only(self):
+        self.assertEqual(pg.narrow({"sonar.sources": "."}, ["a.go", "b/c.go"]),
+                         {"sonar.sources": ".", "sonar.inclusions": "a.go,b/c.go"})
+
+    def test_tests_split_by_the_base_patterns(self):
+        settings = {"sonar.sources": ".", "sonar.tests": ".", "sonar.test.inclusions": "**/*_test.go",
+                    "sonar.exclusions": "**/*_test.go"}
+        narrowed = pg.narrow(settings, ["a.go", "a_test.go", "b/c_test.go"])
+        self.assertEqual(narrowed["sonar.test.inclusions"], "a_test.go,b/c_test.go")
+        self.assertEqual(narrowed["sonar.exclusions"], "**/*_test.go")
+        self.assertEqual(pg.narrow(settings, ["a.go"])["sonar.test.inclusions"], pg.NOTHING)
+
+    def test_test_directory_without_patterns(self):
+        self.assertEqual(pg.narrow({"sonar.tests": "test"}, ["test/a.py"])["sonar.test.inclusions"], "test/a.py")
+
+    def test_base_inclusions_still_apply(self):
+        narrowed = pg.narrow({"sonar.inclusions": "src/**, lib/*.py"}, ["src/a/b.py", "lib/c.py", "lib/d/e.py", "f.py"])
+        self.assertEqual(narrowed["sonar.inclusions"], "src/a/b.py,lib/c.py")
+
+    def test_unreadable_base_patterns_and_very_large_changes_scan_everything(self):
+        for value in ('"a,b"', "src/", "", "a,,b", "file:/x/**", "${x}"):
+            with self.subTest(value=value):
+                self.assertIsNone(pg.narrow({"sonar.inclusions": value}, ["a.py"]))
+        self.assertIsNone(pg.narrow({}, ["x" * 50 + str(i) for i in range(1000)]))
+
+    def test_pattern_wildcards(self):
+        for pattern, name, expected in (("**/*.go", "a.go", True), ("**/*.go", "a/b/c.go", True),
+                                        ("*.go", "a/b.go", False), ("a/**", "a/b/c", True), ("a/**", "ab/c", False),
+                                        ("a?.go", "ab.go", True), ("a?.go", "a/.go", False), ("a.go", "axgo", False),
+                                        ("/a.go", "a.go", True), ("a/**/b.go", "a/b.go", True)):
+            with self.subTest(pattern=pattern, name=name):
+                self.assertEqual(bool(pg.pattern_regex(pattern).fullmatch(name)), expected)
+
+
 class Properties(unittest.TestCase):
     def test_separators_comments_and_continuations(self):
         text = ("# comment\n"
@@ -558,6 +628,7 @@ class Prepare(unittest.TestCase):
         settings = pg.parse_properties(base64.b64decode(found["properties"]).decode())
         self.assertEqual(settings["sonar.sources"], "src")
         self.assertEqual(settings["sonar.exclusions"], pg.DEFAULTS["sonar.exclusions"])
+        self.assertEqual(settings["sonar.inclusions"], "sonar-project.properties,src/a.py")
         self.assertNotIn("sonar.host.url", settings)
         self.assertIn('Dropping "sonar.host.url"', out.getvalue())
         self.assertFalse(os.path.lexists(Path(repo.path, "src", "leak.py")))
@@ -571,6 +642,25 @@ class Prepare(unittest.TestCase):
         self.assertEqual(found, {"scan": "false"})
         self.assertIn("::notice title=sonarqube / pr-gate::Documentation only", out.getvalue())
         self.assertIn("Documentation only", summary.read_text())
+
+    def test_changed_name_that_is_not_an_exact_pattern_scans_the_whole_tree(self):
+        _, env, pull = self.repository({"a.go": "package a\n"}, {"b*.go": "package b\n"})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            found = pg.prepare(env, pull, claims())
+        self.assertEqual(found["scan"], "true")
+        self.assertNotIn("sonar.inclusions", pg.parse_properties(base64.b64decode(found["properties"]).decode()))
+        self.assertIn("Scanning the whole tree", out.getvalue())
+
+    def test_deletion_only_pull_request_skips(self):
+        repo = Repository({"a.go": "package a\n"}, {})
+        self.addCleanup(repo.close)
+        git(repo.path, "rm", "-q", "a.go")
+        git(repo.path, "commit", "-q", "-m", "delete")
+        pull = event(base_sha=repo.base, head_sha=git(repo.path, "rev-parse", "HEAD"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            found = pg.prepare(runner_env(GITHUB_WORKSPACE=repo.path), pull, claims())
+        self.assertEqual(found, {"scan": "false"})
+        self.assertIn("only deletes files", out.getvalue())
 
     def test_checkout_must_be_the_head(self):
         repo, env, pull = self.repository({"a.go": "package a\n"}, {"b.go": "package a\n"})
