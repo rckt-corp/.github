@@ -137,6 +137,14 @@ def wiring(snapshot=None):
             sys.exit(f"Missing {name} quality gate")
 
 
+def is_commit(oid):
+    return subprocess.run(["git", "cat-file", "-e", f"{oid}^{{commit}}"], capture_output=True).returncode == 0
+
+
+def is_ancestor(old, tip):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", old, tip], capture_output=True).returncode == 0
+
+
 def ranges(hook=True):
     # Only the pre-push hook gets refs on stdin. Reading it elsewhere can block forever.
     lines = [line for line in sys.stdin.read().splitlines() if line.strip()] if hook and not sys.stdin.isatty() else []
@@ -146,8 +154,14 @@ def ranges(hook=True):
         _, tip, _, old = line.split()
         if not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in (tip, old)):
             sys.exit("Invalid push refs")
-        if int(tip, 16):
-            yield [f"{old}..{tip}"] if int(old, 16) else [tip, "--not", "--remotes=origin"]
+        if not int(tip, 16):
+            continue
+        if int(old, 16) and is_ancestor(old, tip):
+            yield [f"{old}..{tip}"]
+        else:
+            # A new branch, or one rewritten by a rebase: old..tip would reach every commit the new base
+            # brought in. Check only what neither a remote branch nor the replaced tip already has.
+            yield [tip, "--not", "--remotes=origin", *([old] if int(old, 16) and is_commit(old) else [])]
 
 
 def scan(stage, hook=True):
