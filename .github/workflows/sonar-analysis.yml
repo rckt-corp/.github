@@ -185,6 +185,11 @@ jobs:
     if: ${{ always() && github.repository_owner_id == '166522482' && (github.event_name == 'merge_group' || github.event_name == 'pull_request') }}
     runs-on: ${{ github.event.repository.private && 'muppita-arc-lite' || 'ubuntu-24.04' }}
     timeout-minutes: 35
+    env:
+      # Tools on PATH are mise shims on our runners, and with CI set mise trusts
+      # any config in the working directory: a pull request's own mise file could
+      # run code next to the project token. mise must ignore the checkout.
+      MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}
     steps:
       - name: Fail a cancelled run
         if: cancelled()
@@ -245,7 +250,7 @@ jobs:
           ARTIFACT4: ${{ inputs.artifact4 }}
           PATH4: ${{ inputs.path4 }}
         run: |
-          python3 -I - <<'PYTHON'
+          /usr/bin/python3 -I - <<'PYTHON'
           # Reusable workflows have no context for their own revision, but the
           # OIDC token's job_workflow_sha names it. Run sonar/pr_gate.py from that
           # same revision, which the broker also requires to be trusted. The copy
@@ -330,7 +335,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s  %s\n' "$DIGEST" "$GATE" | sha256sum --check --status
-          python3 -I "$GATE" place
+          /usr/bin/python3 -I "$GATE" place
       - name: Install verified scanner
         if: steps.prepare.outputs.scan == 'true'
         id: scanner

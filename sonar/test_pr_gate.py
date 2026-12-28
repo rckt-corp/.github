@@ -809,6 +809,16 @@ class Workflow(unittest.TestCase):
         start = job.index("args=(")
         self.assertIn("-Dsonar.scm.exclusions.disabled=true", job[start:job.index(")", start)].split())
 
+    def test_no_step_reads_the_pull_requests_mise_config(self):
+        job = self.pr_gate()
+        settings = job[:job.index("\n    steps:\n")]
+        self.assertIn("\n    env:\n", settings)
+        self.assertIn("\n      MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}", settings)
+        # A step may not take the setting back, and Python never comes from PATH.
+        self.assertEqual(job.count("MISE_"), 2)
+        self.assertEqual(len(re.findall(r"(?m)^ +/usr/bin/python3 -I ", job)), 2)
+        self.assertIsNone(re.search(r"(?m)(?<!/usr/bin/)python3 ", job))
+
     def test_the_scanner_gets_only_the_named_variables(self):
         job = self.pr_gate()
         start = job.index("          (\n            # Only these variables reach the scanner")
