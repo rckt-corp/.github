@@ -408,7 +408,12 @@ jobs:
           # request's mise config, whose hooks run commands. Never trust that file:
           # ask for the real binary from outside the checkout and name it instead.
           node="$(cd / && node -p process.execPath)" || node=
-          [[ "$node" != /* ]] || args+=("-Dsonar.nodejs.executable=$node")
+          if [[ "$node" != /* || ! -x "$node" || "$node" == "$GITHUB_WORKSPACE"/* ]]; then
+            echo "::error title=sonarqube / pr-gate::No Node.js was found outside the checkout"
+            exit 1
+          fi
+          args+=("-Dsonar.nodejs.executable=$node")
+          checkout="$GITHUB_WORKSPACE"
           # Scanner output can echo PR-controlled text: it must not issue workflow commands.
           stop="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
           echo "::stop-commands::$stop"
@@ -421,6 +426,8 @@ jobs:
             while IFS= read -r name; do
               [[ "$keep" == *" $name "* ]] || unset "$name" 2>/dev/null || true
             done < <(compgen -e)
+            # Any other mise shim must not read the pull request's config either.
+            export MISE_IGNORED_CONFIG_PATHS="$checkout"
             export SONAR_TOKEN="$sonar_token" HOME="$work/home" SONAR_USER_HOME="$work/home/.sonar" \
               SONAR_SCANNER_JAVA_OPTS=-Xmx1024m GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
               GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null \
