@@ -38,6 +38,9 @@ PROPERTIES = "sonar-project.properties"
 TIMEOUT = 20
 # Must match the docs-only rule in sonar-analysis.yml's analyze job (test_pr_gate checks it).
 DOCS = re.compile(rb"(?i)(?:docs/.*[.](?:md|rst|txt)|(?:changelog|contributing|code_of_conduct|security)[.]md|license(?:[.](?:md|txt))?)")
+TESTS = "sonar.tests"
+INCLUSIONS = "sonar.inclusions"
+TEST_INCLUSIONS = "sonar.test.inclusions"
 # Must match the defaults analyze writes when a repository has no sonar-project.properties.
 DEFAULTS = {
     "sonar.sources": ".",
@@ -54,10 +57,10 @@ DEFAULTS = {
 # sonar.scm.disabled, sonar.typescript.node, sonar.qualitygate.*).
 ALLOWED = frozenset({
     "sonar.sources",
-    "sonar.tests",
-    "sonar.inclusions",
+    TESTS,
+    INCLUSIONS,
     "sonar.exclusions",
-    "sonar.test.inclusions",
+    TEST_INCLUSIONS,
     "sonar.test.exclusions",
     "sonar.coverage.exclusions",
     "sonar.cpd.exclusions",
@@ -246,20 +249,20 @@ def narrow(settings, names):
     that are tests on the base branch may be listed as test inclusions.
     """
     narrowed = dict(settings)
-    if "sonar.inclusions" in settings:
-        sources = matching(names, settings["sonar.inclusions"])
+    if INCLUSIONS in settings:
+        sources = matching(names, settings[INCLUSIONS])
     else:
         sources = names + [GO_MODULES] * any(name.endswith(".go") for name in names)
     if sources is None:
         return None
-    narrowed["sonar.inclusions"] = ",".join(sources) or NOTHING
-    if "sonar.tests" in settings or "sonar.test.inclusions" in settings:
-        tests = below(names, settings.get("sonar.tests", "."))
-        if tests is not None and "sonar.test.inclusions" in settings:
-            tests = matching(tests, settings["sonar.test.inclusions"])
+    narrowed[INCLUSIONS] = ",".join(sources) or NOTHING
+    if TESTS in settings or TEST_INCLUSIONS in settings:
+        tests = below(names, settings.get(TESTS, "."))
+        if tests is not None and TEST_INCLUSIONS in settings:
+            tests = matching(tests, settings[TEST_INCLUSIONS])
         if tests is None:
             return None
-        narrowed["sonar.test.inclusions"] = ",".join(tests) or NOTHING
+        narrowed[TEST_INCLUSIONS] = ",".join(tests) or NOTHING
     return narrowed if len(encoded(narrowed)) <= MAX_ENCODED else None
 
 

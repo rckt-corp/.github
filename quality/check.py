@@ -145,9 +145,15 @@ def is_ancestor(old, tip):
     return subprocess.run(["git", "merge-base", "--is-ancestor", old, tip], capture_output=True).returncode == 0
 
 
-def ranges(hook=True):
+def pushed_refs(hook):
     # Only the pre-push hook gets refs on stdin. Reading it elsewhere can block forever.
-    lines = [line for line in sys.stdin.read().splitlines() if line.strip()] if hook and not sys.stdin.isatty() else []
+    if not hook or sys.stdin.isatty():
+        return []
+    return [line for line in sys.stdin.read().splitlines() if line.strip()]
+
+
+def ranges(hook=True):
+    lines = pushed_refs(hook)
     if not lines:
         yield ["HEAD", "--not", "--remotes"]
     for line in lines:
