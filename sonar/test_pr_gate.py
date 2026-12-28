@@ -67,11 +67,16 @@ class Repository:
         git(self.path, "add", "-A")
         git(self.path, "commit", "-q", "--allow-empty", "-m", "base")
         self.base = git(self.path, "rev-parse", "HEAD")
+        self.fetched(self.base)
         git(self.path, "checkout", "-q", "-b", "feature/x")
         self.write(head_files)
         git(self.path, "add", "-A")
         git(self.path, "commit", "-q", "--allow-empty", "-m", "head")
         self.head = git(self.path, "rev-parse", "HEAD")
+
+    def fetched(self, commit):
+        """Set what the checkout fetched as the base branch."""
+        git(self.path, "update-ref", "refs/remotes/origin/main", commit)
 
     def write(self, files):
         for name, content in files.items():
@@ -158,6 +163,7 @@ class Scope(unittest.TestCase):
         git(repo.path, "add", "-A")
         git(repo.path, "commit", "-q", "-m", "main moved on")
         moved = git(repo.path, "rev-parse", "HEAD")
+        repo.fetched(moved)
         self.assertFalse(pg.scope(repo.path, moved, repo.head, False))
 
     def test_unknown_diff_scans(self):
@@ -176,6 +182,124 @@ class Scope(unittest.TestCase):
         git(repo.path, "config", "core.fsmonitor", command)
         self.assertTrue(pg.scope(repo.path, repo.base, repo.head, False))
         self.assertFalse(marker.exists())
+
+
+class ChangedFiles(unittest.TestCase):
+    def changed(self, base, head):
+        repo = Repository(base, head)
+        self.addCleanup(repo.close)
+        return pg.changed_files(repo.path, repo.base, repo.head)
+
+    def test_lists_only_added_and_changed_files(self):
+        self.assertEqual(self.changed({"a.go": "package a\n", "b.go": "package b\n"},
+                                      {"a.go": "package a\n\n", "new dir/c d.go": "package c\n"}),
+                         ["a.go", "new dir/c d.go"])
+
+    def test_deleted_files_are_not_listed(self):
+        repo = Repository({"a.go": "package a\n"}, {"b.go": "package b\n"})
+        self.addCleanup(repo.close)
+        git(repo.path, "rm", "-q", "a.go")
+        git(repo.path, "commit", "-q", "-m", "delete")
+        self.assertEqual(pg.changed_files(repo.path, repo.base, git(repo.path, "rev-parse", "HEAD")), ["b.go"])
+
+    def test_names_that_are_not_exact_patterns_give_none(self):
+        for name in ("a*.go", "a?.go", "a,b.go", 'a".go', "${sonar.token}.go", " a.go", "a.go ", "a\\b.go",
+                     "file:a.go", "FILE:a.go", "File:/x/a.go", "{b64}x/a.go", "{aes}a.go", ":a.go", "1:x/a.go",
+                     "~a.go", "a\u2028b.go", "a\u0085b.go", "a\tb.go", "caf\u00e9.go", "\u4e2d/a.go"):
+            with self.subTest(name=name):
+                self.assertIsNone(self.changed({"x.go": "x"}, {name: "y", "x.go": "z"}))
+
+    def test_ordinary_names_are_exact_patterns(self):
+        names = ["(tabs)/[id].tsx", "+html.tsx", "@types/a b.d.ts", "_a-b.py", ".github/x.yml", "a"]
+        self.assertEqual(self.changed({"x.go": "x"}, dict.fromkeys(names, "y")), sorted(names, key=str.encode))
+
+    def test_a_base_branch_newer_than_the_event_gives_none(self):
+        # The PR merged main, then undid a fix main had made. Against the event's older base, auth.go looks unchanged.
+        repo = Repository({"auth.go": "bad\n"}, {"new.go": "new\n"})
+        self.addCleanup(repo.close)
+        git(repo.path, "checkout", "-q", "main")
+        repo.write({"auth.go": "good\n"})
+        git(repo.path, "commit", "-q", "-am", "fix")
+        fixed = git(repo.path, "rev-parse", "HEAD")
+        git(repo.path, "checkout", "-q", "feature/x")
+        git(repo.path, "merge", "-q", "--no-edit", "main")
+        repo.write({"auth.go": "bad\n"})
+        git(repo.path, "commit", "-q", "-am", "undo")
+        head = git(repo.path, "rev-parse", "HEAD")
+        self.assertEqual(pg.changed_files(repo.path, repo.base, head), ["new.go"])
+        repo.fetched(fixed)
+        self.assertIsNone(pg.changed_files(repo.path, repo.base, head))
+        self.assertTrue(pg.scope(repo.path, repo.base, head, False))
+        self.assertEqual(pg.changed_files(repo.path, fixed, head), ["auth.go", "new.go"])
+
+    def test_unfetched_base_branch_gives_none(self):
+        repo = Repository({"a.go": "a"}, {"a.go": "b"})
+        self.addCleanup(repo.close)
+        git(repo.path, "update-ref", "-d", "refs/remotes/origin/main")
+        self.assertIsNone(pg.changed_files(repo.path, repo.base, repo.head))
+
+    def test_unknown_diff_gives_none(self):
+        repo = Repository({"a.go": "a"}, {"a.go": "b"})
+        self.addCleanup(repo.close)
+        self.assertIsNone(pg.changed_files(repo.path, "d" * 40, repo.head))
+
+    def test_undecodable_names_give_none(self):
+        def latin1(args, cwd):
+            return subprocess.CompletedProcess(args, 0, b"a" * 40 if args[0] == "merge-base" else b"\xe9.go\0", b"")
+
+        self.assertIsNone(pg.changed_files("/unused", "a" * 40, "b" * 40, latin1))
+
+
+class Narrow(unittest.TestCase):
+    def test_sources_only(self):
+        self.assertEqual(pg.narrow({"sonar.sources": "."}, ["a.py", "b/c.py"]),
+                         {"sonar.sources": ".", "sonar.inclusions": "a.py,b/c.py"})
+
+    def test_go_changes_keep_the_module_files(self):
+        self.assertEqual(pg.narrow({"sonar.sources": "."}, ["b/c.go"])["sonar.inclusions"], "b/c.go,**/go.mod")
+
+    def test_tests_split_by_the_base_patterns(self):
+        settings = {"sonar.sources": ".", "sonar.tests": ".", "sonar.test.inclusions": "**/*_test.go",
+                    "sonar.exclusions": "**/*_test.go"}
+        narrowed = pg.narrow(settings, ["a.go", "a_test.go", "b/c_test.go"])
+        self.assertEqual(narrowed["sonar.test.inclusions"], "a_test.go,b/c_test.go")
+        self.assertEqual(narrowed["sonar.exclusions"], "**/*_test.go")
+        self.assertEqual(pg.narrow(settings, ["a.go"])["sonar.test.inclusions"], pg.NOTHING)
+
+    def test_test_directory_without_patterns(self):
+        # A test inclusion is also an exclusion for sources, so src/a.py must not be listed as one.
+        narrowed = pg.narrow({"sonar.sources": "src", "sonar.tests": "test, ./e2e/"},
+                             ["src/a.py", "test/a.py", "e2e/b.py", "tests/c.py"])
+        self.assertEqual(narrowed["sonar.test.inclusions"], "test/a.py,e2e/b.py")
+        self.assertEqual(narrowed["sonar.inclusions"], "src/a.py,test/a.py,e2e/b.py,tests/c.py")
+        only_source = pg.narrow({"sonar.sources": "src", "sonar.tests": "test"}, ["src/a.py"])
+        self.assertEqual(only_source["sonar.test.inclusions"], pg.NOTHING)
+
+    def test_unreadable_test_directories_scan_everything(self):
+        for value in ("", "test,,e2e", "te*t", "../test", "${x}"):
+            with self.subTest(value=value):
+                self.assertIsNone(pg.narrow({"sonar.tests": value}, ["test/a.py"]))
+
+    def test_base_inclusions_still_apply(self):
+        narrowed = pg.narrow({"sonar.inclusions": "src/**, lib/*.py"}, ["src/a/b.py", "lib/c.py", "lib/d/e.py", "f.py"])
+        self.assertEqual(narrowed["sonar.inclusions"], "src/a/b.py,lib/c.py")
+
+    def test_unreadable_base_patterns_and_very_large_changes_scan_everything(self):
+        for value in ('"a,b"', "src/", "", "a,,b", "file:/x/**", "FILE:/x/**", "{b64}eA==", "${x}"):
+            with self.subTest(value=value):
+                self.assertIsNone(pg.narrow({"sonar.inclusions": value}, ["a.py"]))
+        self.assertIsNone(pg.narrow({}, ["x" * 50 + str(i) for i in range(2000)]))
+        # The limit is on the encoded settings: escaped names are several times longer.
+        self.assertIsNotNone(pg.narrow({}, ["x" * 50 + str(i) for i in range(400)]))
+        self.assertIsNone(pg.narrow({}, ["\u4e2d" * 50 + str(i) for i in range(400)]))
+
+    def test_pattern_wildcards(self):
+        for pattern, name, expected in (("**/*.go", "a.go", True), ("**/*.go", "a/b/c.go", True),
+                                        ("*.go", "a/b.go", False), ("a/**", "a/b/c", True), ("a/**", "ab/c", False),
+                                        ("a?.go", "ab.go", True), ("a?.go", "a/.go", False), ("a.go", "axgo", False),
+                                        ("/a.go", "a.go", True), ("a/**/b.go", "a/b.go", True)):
+            with self.subTest(pattern=pattern, name=name):
+                self.assertEqual(bool(pg.pattern_regex(pattern).fullmatch(name)), expected)
 
 
 class Properties(unittest.TestCase):
@@ -558,6 +682,7 @@ class Prepare(unittest.TestCase):
         settings = pg.parse_properties(base64.b64decode(found["properties"]).decode())
         self.assertEqual(settings["sonar.sources"], "src")
         self.assertEqual(settings["sonar.exclusions"], pg.DEFAULTS["sonar.exclusions"])
+        self.assertEqual(settings["sonar.inclusions"], "sonar-project.properties,src/a.py")
         self.assertNotIn("sonar.host.url", settings)
         self.assertIn('Dropping "sonar.host.url"', out.getvalue())
         self.assertFalse(os.path.lexists(Path(repo.path, "src", "leak.py")))
@@ -571,6 +696,25 @@ class Prepare(unittest.TestCase):
         self.assertEqual(found, {"scan": "false"})
         self.assertIn("::notice title=sonarqube / pr-gate::Documentation only", out.getvalue())
         self.assertIn("Documentation only", summary.read_text())
+
+    def test_changed_name_that_is_not_an_exact_pattern_scans_the_whole_tree(self):
+        _, env, pull = self.repository({"a.go": "package a\n"}, {"b*.go": "package b\n"})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            found = pg.prepare(env, pull, claims())
+        self.assertEqual(found["scan"], "true")
+        self.assertNotIn("sonar.inclusions", pg.parse_properties(base64.b64decode(found["properties"]).decode()))
+        self.assertIn("Scanning the whole tree", out.getvalue())
+
+    def test_deletion_only_pull_request_skips(self):
+        repo = Repository({"a.go": "package a\n"}, {})
+        self.addCleanup(repo.close)
+        git(repo.path, "rm", "-q", "a.go")
+        git(repo.path, "commit", "-q", "-m", "delete")
+        pull = event(base_sha=repo.base, head_sha=git(repo.path, "rev-parse", "HEAD"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            found = pg.prepare(runner_env(GITHUB_WORKSPACE=repo.path), pull, claims())
+        self.assertEqual(found, {"scan": "false"})
+        self.assertIn("only deletes files", out.getvalue())
 
     def test_checkout_must_be_the_head(self):
         repo, env, pull = self.repository({"a.go": "package a\n"}, {"b.go": "package a\n"})

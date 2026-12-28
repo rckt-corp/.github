@@ -8,7 +8,8 @@ and never executes or imports anything from it. Every error fails the check.
 Modes:
   prepare  (default) re-check the event, cross-check the PR against the OIDC
            claims, apply the docs-only scope rule to the PR diff, and build the
-           scanner settings from the BASE branch's sonar-project.properties.
+           scanner settings from the BASE branch's sonar-project.properties,
+           narrowed to the files the pull request changed. Main keeps full scans.
   place    copy downloaded coverage artifacts into the checkout without
            following links or writing into .git.
 """
@@ -87,6 +88,21 @@ FORK = ("Pull requests from forks can't be analysed: they get no OIDC token. A m
 # An artifact may not create these anywhere: they change what git or the scanner reads.
 PROTECTED = frozenset({".gitignore", ".gitattributes", PROPERTIES})
 SYMLINK = b"120000"
+# The only names passed to the scanner as exact patterns: ASCII letters, digits and this punctuation, without
+# "/" , "=", "&", "#", "'" or a space in front. The scanner gives other names a meaning of their own (file:x, {b64}x)
+# or matches them with nothing (:x, 1:x, and non-ASCII names when the runner sets no UTF-8 locale), and a file it
+# doesn't match is silently left out of the scan.
+EXACT = re.compile(r"[\w.()\[\]@+-](?:[\w.()\[\]@+/=&#' -]*[\w.()\[\]@+/=&#'-])?", re.ASCII)
+UNREADABLE = re.compile(r"[\"\\$\x00-\x1f\x7f]")
+WILDCARDS = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+# An inclusion that matches no file, for a PR that changes only the other kind.
+NOTHING = "no-changed-file-of-this-kind"
+# The scanner finds a Go file's import path, which Go coverage uses, only through an indexed go.mod.
+GO_MODULES = "**/go.mod"
+# The encoded settings travel in one environment variable, which Linux limits to 128 KiB.
+MAX_ENCODED = 120_000
+# The branch the scanner itself compares with (sonar.pullrequest.base).
+BASE_REF = f"refs/remotes/origin/{BASE}"
 GIT_DIR = ".git"
 
 
@@ -158,15 +174,93 @@ def run_git(args, cwd):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
 
 
-def scope(workspace, base_sha, head, include_readme, git=run_git):
-    """Return True when the PR diff (merge base of base and head, against head) needs a scan."""
-    merge_base = git(["merge-base", base_sha, head], workspace)
-    found = ascii_text(merge_base.stdout)
-    if merge_base.returncode != 0 or not SHA.fullmatch(found):
-        return True
-    diff = git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z",
+def pull_request_diff(workspace, base_sha, head, git, *options):
+    """Return (return code, `-z` path list) for the PR diff: the merge base of base and head, against head.
+
+    The scanner compares with the fetched base branch, which can be newer than
+    the event's base commit. The diff is unknown unless both give the same,
+    single merge base: otherwise it could miss a file the scanner calls changed.
+    """
+    bases = [git(["merge-base", "--all", base, head], workspace) for base in (base_sha, BASE_REF)]
+    found = ascii_text(bases[0].stdout)
+    if any(base.returncode != 0 or ascii_text(base.stdout) != found for base in bases) or not SHA.fullmatch(found):
+        return 1, b""
+    diff = git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", *options,
                 found, head, "--"], workspace)
-    return needs_scan(diff.returncode, diff.stdout, include_readme)
+    return diff.returncode, diff.stdout
+
+
+def scope(workspace, base_sha, head, include_readme, git=run_git):
+    """Return True when the PR diff needs a scan."""
+    return needs_scan(*pull_request_diff(workspace, base_sha, head, git), include_readme)
+
+
+# Changed files only --------------------------------------------------------------------------------
+
+def changed_files(workspace, base_sha, head, git=run_git):
+    """Return the files the PR adds or changes, or None when they can't be listed as exact scanner patterns."""
+    code, stdout = pull_request_diff(workspace, base_sha, head, git, "--diff-filter=d")
+    if code != 0:
+        return None
+    try:
+        names = [raw.decode(UTF8) for raw in stdout.split(b"\0") if raw]
+    except UnicodeDecodeError:
+        return None
+    return names if all(EXACT.fullmatch(name) for name in names) else None
+
+
+def pattern_regex(pattern):
+    """Translate a scanner path pattern: ** crosses directories, * and ? stay inside one."""
+    out = []
+    for token in re.findall(r"\*\*/|\*\*|\*|\?|[^*?]+", pattern.lstrip("/")):
+        out.append(WILDCARDS.get(token) or re.escape(token))
+    return re.compile("".join(out), re.DOTALL)
+
+
+def matching(names, patterns):
+    """Return the names any of the comma-separated patterns match, or None when they can't be read safely."""
+    found = [pattern.strip() for pattern in patterns.split(",")]
+    if any(not pattern or pattern.endswith("/") or UNREADABLE.search(pattern) or pattern.startswith("{")
+           or pattern.lower().startswith("file:") for pattern in found):
+        return None
+    regexes = [pattern_regex(pattern) for pattern in found]
+    return [name for name in names if any(regex.fullmatch(name) for regex in regexes)]
+
+
+def below(names, roots):
+    """Return the names in any of the comma-separated directories (or files), or None when they can't be read."""
+    found = [root.strip().removeprefix("./").rstrip("/") for root in roots.split(",")]
+    if any(not root or not EXACT.fullmatch(root) or ".." in root.split("/") for root in found):
+        return None
+    return [name for name in names if any(root in (".", name) or name.startswith(root + "/") for root in found)]
+
+
+def narrow(settings, names):
+    """Return settings that index only the named files, or None to scan the whole tree.
+
+    The base branch's own inclusions still apply: a file must be named and match
+    them. Exclusions are separate settings and still win.
+
+    The scanner also treats every test inclusion as an exclusion for sources, so
+    a changed source file named there would not be analysed at all. Only files
+    that are tests on the base branch may be listed as test inclusions.
+    """
+    narrowed = dict(settings)
+    if "sonar.inclusions" in settings:
+        sources = matching(names, settings["sonar.inclusions"])
+    else:
+        sources = names + [GO_MODULES] * any(name.endswith(".go") for name in names)
+    if sources is None:
+        return None
+    narrowed["sonar.inclusions"] = ",".join(sources) or NOTHING
+    if "sonar.tests" in settings or "sonar.test.inclusions" in settings:
+        tests = below(names, settings.get("sonar.tests", "."))
+        if tests is not None and "sonar.test.inclusions" in settings:
+            tests = matching(tests, settings["sonar.test.inclusions"])
+        if tests is None:
+            return None
+        narrowed["sonar.test.inclusions"] = ",".join(tests) or NOTHING
+    return narrowed if len(encoded(narrowed)) <= MAX_ENCODED else None
 
 
 # sonar-project.properties ------------------------------------------------------------------------
@@ -271,6 +365,11 @@ def escape(text, key):
         else:
             out.append(surrogates(char))
     return "".join(out)
+
+
+def encoded(settings):
+    """Return the settings as the base64 text the scan step decodes."""
+    return base64.b64encode(render(settings).encode(ASCII)).decode(ASCII)
 
 
 def render(settings):
@@ -564,6 +663,12 @@ def checked_out(workspace, head, git):
         raise Closed(f"the checkout is not the pull request head {head}")
 
 
+def skip(env, pr, message):
+    print(f"::notice title={TITLE}::{message}")
+    summary(env, f"Pull request #{pr.number} at {pr.head}: {message}")
+    return {"scan": "false"}
+
+
 def prepare(env, event, claims, git=run_git):
     """Return the step outputs for a pull request that the workflow decided to scan."""
     repository = env.get("GITHUB_REPOSITORY", "")
@@ -576,19 +681,24 @@ def prepare(env, event, claims, git=run_git):
     workspace = env["GITHUB_WORKSPACE"]
     checked_out(workspace, pr.head, git)
     if not scope(workspace, pr.base_sha, pr.head, env.get("INCLUDE_README") == "true", git):
-        message = "Documentation only or unchanged tree. Skipping SonarQube."
-        print(f"::notice title={TITLE}::{message}")
-        summary(env, f"Pull request #{pr.number} at {pr.head}: {message}")
-        return {"scan": "false"}
+        return skip(env, pr, "Documentation only or unchanged tree. Skipping SonarQube.")
+    names = changed_files(workspace, pr.base_sha, pr.head, git)
+    if names == []:
+        return skip(env, pr, "The pull request only deletes files, so it has no code to analyse. Skipping SonarQube.")
     settings, dropped = scanner_settings(base_properties(workspace, pr.base_sha, git))
+    narrowed = None if names is None else narrow(settings, names)
+    if narrowed is None:
+        print("The changed files can't be passed to the scanner as exact paths. Scanning the whole tree.")
+    else:
+        settings = narrowed
+        print(f"Scanning only the {len(names)} file(s) this pull request adds or changes.")
     for key in dropped:
         print(f"Dropping {json.dumps(key)} from the base {PROPERTIES}: not in the pr-gate allowlist.")
     raw_checkout(workspace, git)
     removed = remove_symlinks(workspace)
     if removed:
         print(f"Removed {removed} symbolic link(s) from the pull request tree before analysis.")
-    encoded = base64.b64encode(render(settings).encode(ASCII)).decode(ASCII)
-    return {"scan": "true", "pr": str(pr.number), "base": pr.base, "head": pr.head, "properties": encoded}
+    return {"scan": "true", "pr": str(pr.number), "base": pr.base, "head": pr.head, "properties": encoded(settings)}
 
 
 def place_artifacts(env, git=run_git):
