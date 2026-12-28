@@ -88,10 +88,11 @@ FORK = ("Pull requests from forks can't be analysed: they get no OIDC token. A m
 # An artifact may not create these anywhere: they change what git or the scanner reads.
 PROTECTED = frozenset({".gitignore", ".gitattributes", PROPERTIES})
 SYMLINK = b"120000"
-# The only names passed to the scanner as exact patterns: letters, digits and this punctuation, without
+# The only names passed to the scanner as exact patterns: ASCII letters, digits and this punctuation, without
 # "/" , "=", "&", "#", "'" or a space in front. The scanner gives other names a meaning of their own (file:x, {b64}x)
-# or matches them with nothing (:x, 1:x), and a file it doesn't match is silently left out of the scan.
-EXACT = re.compile(r"[\w.()\[\]@+-](?:[\w.()\[\]@+/=&#' -]*[\w.()\[\]@+/=&#'-])?")
+# or matches them with nothing (:x, 1:x, and non-ASCII names when the runner sets no UTF-8 locale), and a file it
+# doesn't match is silently left out of the scan.
+EXACT = re.compile(r"[\w.()\[\]@+-](?:[\w.()\[\]@+/=&#' -]*[\w.()\[\]@+/=&#'-])?", re.ASCII)
 UNREADABLE = re.compile(r"[\"\\$\x00-\x1f\x7f]")
 WILDCARDS = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
 # An inclusion that matches no file, for a PR that changes only the other kind.

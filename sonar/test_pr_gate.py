@@ -192,8 +192,8 @@ class ChangedFiles(unittest.TestCase):
 
     def test_lists_only_added_and_changed_files(self):
         self.assertEqual(self.changed({"a.go": "package a\n", "b.go": "package b\n"},
-                                      {"a.go": "package a\n\n", "new dir/c é.go": "package c\n"}),
-                         ["a.go", "new dir/c é.go"])
+                                      {"a.go": "package a\n\n", "new dir/c d.go": "package c\n"}),
+                         ["a.go", "new dir/c d.go"])
 
     def test_deleted_files_are_not_listed(self):
         repo = Repository({"a.go": "package a\n"}, {"b.go": "package b\n"})
@@ -205,12 +205,12 @@ class ChangedFiles(unittest.TestCase):
     def test_names_that_are_not_exact_patterns_give_none(self):
         for name in ("a*.go", "a?.go", "a,b.go", 'a".go', "${sonar.token}.go", " a.go", "a.go ", "a\\b.go",
                      "file:a.go", "FILE:a.go", "File:/x/a.go", "{b64}x/a.go", "{aes}a.go", ":a.go", "1:x/a.go",
-                     "~a.go", "a\u2028b.go", "a\u0085b.go", "a\tb.go"):
+                     "~a.go", "a\u2028b.go", "a\u0085b.go", "a\tb.go", "caf\u00e9.go", "\u4e2d/a.go"):
             with self.subTest(name=name):
                 self.assertIsNone(self.changed({"x.go": "x"}, {name: "y", "x.go": "z"}))
 
     def test_ordinary_names_are_exact_patterns(self):
-        names = ["(tabs)/[id].tsx", "+html.tsx", "@types/a b.d.ts", "_a-b.py", ".github/x.yml", "\u4e2d/\u00e9.go", "a"]
+        names = ["(tabs)/[id].tsx", "+html.tsx", "@types/a b.d.ts", "_a-b.py", ".github/x.yml", "a"]
         self.assertEqual(self.changed({"x.go": "x"}, dict.fromkeys(names, "y")), sorted(names, key=str.encode))
 
     def test_a_base_branch_newer_than_the_event_gives_none(self):
