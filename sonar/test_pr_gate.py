@@ -809,6 +809,21 @@ class Workflow(unittest.TestCase):
         start = job.index("args=(")
         self.assertIn("-Dsonar.scm.exclusions.disabled=true", job[start:job.index(")", start)].split())
 
+    def test_the_scanner_gets_only_the_named_variables(self):
+        job = self.pr_gate()
+        start = job.index("          (\n            # Only these variables reach the scanner")
+        block = job[start:job.index("          scanned=$?", start)]
+        with tempfile.TemporaryDirectory() as directory:
+            script = "set -uo pipefail\nwork=/work scanner=/usr/bin/env sonar_token=t checkout=$GITHUB_WORKSPACE args=(-u UNUSED)\n"
+            result = subprocess.run(
+                ["bash", "-c", script + block], capture_output=True, text=True, check=True,
+                env={"PATH": "/usr/bin:/bin", "GITHUB_WORKSPACE": directory, "CI": "true", "SONAR_SCANNER_OPTS": "-Dx=y"})
+        seen = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual(seen["MISE_IGNORED_CONFIG_PATHS"], directory)
+        self.assertEqual(seen["SONAR_TOKEN"], "t")
+        for name in ("CI", "GITHUB_WORKSPACE", "SONAR_SCANNER_OPTS"):
+            self.assertNotIn(name, seen)
+
     def test_node_is_found_outside_the_checkout(self):
         job = self.pr_gate()
         start = job.index('node="$(')
@@ -819,15 +834,24 @@ class Workflow(unittest.TestCase):
             tools.mkdir()
             shim = tools / "node"
             # Like mise's shim: it refuses to run below an untrusted config.
-            for answer, expected in (('[ "$PWD" = / ] && echo /opt/node/bin/node', "-Dsonar.nodejs.executable=/opt/node/bin/node\n"),
-                                     ("exit 1", "\n"), ("echo node", "\n")):
+            for name in (checkout / "node", tools / "real"):
+                name.write_text("#!/bin/sh\n")
+                name.chmod(0o755)
+            real = tools / "real"
+            for answer, found in ((f'[ "$PWD" = / ] && echo {real}', True), ("exit 1", False), ("echo node", False),
+                                  (f"echo {tools}/missing", False), (f"echo {checkout}/node", False)):
                 shim.write_text(f"#!/bin/sh\n{answer}\n")
                 shim.chmod(0o755)
                 with self.subTest(answer=answer):
                     result = subprocess.run(
                         ["bash", "-c", f"set -euo pipefail\nargs=()\n{step}\necho \"${{args[*]-}}\""],
-                        cwd=checkout, env={"PATH": f"{tools}:/usr/bin:/bin"}, capture_output=True, text=True, check=True)
-                    self.assertEqual(result.stdout, expected)
+                        cwd=checkout, env={"PATH": f"{tools}:/usr/bin:/bin", "GITHUB_WORKSPACE": str(checkout)},
+                        capture_output=True, text=True)
+                    if found:
+                        self.assertEqual((result.returncode, result.stdout), (0, f"-Dsonar.nodejs.executable={real}\n"))
+                    else:
+                        self.assertEqual(result.returncode, 1)
+                        self.assertNotIn("sonar.nodejs.executable", result.stdout)
 
 
 if __name__ == "__main__":
