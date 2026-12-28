@@ -27,8 +27,14 @@ class Policy(unittest.TestCase):
         tip = "a" * 40
         old = "b" * 40
         zero = "0" * 40
-        with patch("sys.stdin", io.StringIO(f"x {tip} y {old}\nx {tip} y {zero}\nx {zero} y {old}\n")):
+        refs = f"x {tip} y {old}\nx {tip} y {zero}\nx {zero} y {old}\n"
+        with patch.object(check, "is_ancestor", return_value=True), patch("sys.stdin", io.StringIO(refs)):
             self.assertEqual(list(check.ranges()), [[old + ".." + tip], [tip, "--not", "--remotes=origin"]])
+        # A rebased push: the replaced tip is not an ancestor, so only what no remote and the old tip have is checked.
+        for known, excluded in [(True, [old]), (False, [])]:
+            with patch.object(check, "is_ancestor", return_value=False), patch.object(check, "is_commit", return_value=known), \
+                    patch("sys.stdin", io.StringIO(f"x {tip} y {old}\n")):
+                self.assertEqual(list(check.ranges()), [[tip, "--not", "--remotes=origin", *excluded]])
         with patch("sys.stdin", io.StringIO("x invalid y tip")), self.assertRaises(SystemExit):
             list(check.ranges())
         with patch("sys.stdin", io.StringIO("")):
