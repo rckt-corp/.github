@@ -7,9 +7,11 @@ and never executes or imports anything from it. Every error fails the check.
 
 Modes:
   prepare  (default) re-check the event, cross-check the PR against the OIDC
-           claims, apply the docs-only scope rule to the PR diff, and build the
-           scanner settings from the BASE branch's sonar-project.properties,
-           narrowed to the files the pull request changed. Main keeps full scans.
+           claims, apply the docs-only scope rule to the PR's diff against its own
+           base branch, and build the scanner settings from MAIN's
+           sonar-project.properties, narrowed to the files the pull request
+           changed. The base can be any branch, such as the layer below in a
+           stack. Main keeps full scans.
   place    copy downloaded coverage artifacts into the checkout without
            following links or writing into .git.
 """
@@ -29,7 +31,10 @@ TITLE = "sonarqube / pr-gate"
 SWITCH = "SONAR_PR_GATE"
 AUDIENCE = "rckt-sonar-ci"
 ANALYSIS = "rckt-corp/.github/.github/workflows/sonar-analysis.yml@"
-BASE = "main"
+# The only branch whose files are reviewed, so the only one the scanner settings may come from.
+MAIN = "main"
+# Where the checkout keeps the fetched branches, and where the scanner looks for sonar.pullrequest.base.
+ORIGIN = "refs/remotes/origin/"
 PULL_REQUEST = "pull_request"
 SHA = re.compile(r"[0-9a-f]{40}")
 PULL_REF = re.compile(r"refs/pull/(\d{1,10})/merge")
@@ -50,7 +55,7 @@ DEFAULTS = {
                         "**/*.jks,**/*.keystore,**/certs/**,**/profiles/**,**/*.pfx,**/*.der,**/*.pkcs12,"
                         "**/*.asc,**/*.gpg,**/*.kdbx,**/*.tfstate,**/.env*",
 }
-# Keys copied from the base branch's sonar-project.properties. They choose what
+# Keys copied from main's sonar-project.properties. They choose what
 # is analysed and where coverage reports are; none of them names a host, a
 # token, a project, an executable or a scanner switch. Every other key is
 # dropped and logged (for example sonar.projectKey, sonar.host.url,
@@ -84,8 +89,7 @@ UTF8 = "utf-8"
 ASCII = "ascii"
 UTF16 = "utf-16-le"
 SURROGATES = "surrogatepass"
-# The workflow's decision step prints these same messages (test_pr_gate checks it).
-NOT_MAIN = f"pr-gate only analyses pull requests into {BASE}; this pull request targets another branch."
+# The workflow's decision step prints this same message (test_pr_gate checks it).
 FORK = ("Pull requests from forks can't be analysed: they get no OIDC token. A maintainer must push "
         "the commit to a branch in this repository and open the pull request from there.")
 # An artifact may not create these anywhere: they change what git or the scanner reads.
@@ -104,8 +108,9 @@ NOTHING = "no-changed-file-of-this-kind"
 GO_MODULES = "**/go.mod"
 # The encoded settings travel in one environment variable, which Linux limits to 128 KiB.
 MAX_ENCODED = 120_000
-# The branch the scanner itself compares with (sonar.pullrequest.base).
-BASE_REF = f"refs/remotes/origin/{BASE}"
+# Base branch names the scanner is sure to read as we do. When it can't find the branch it only warns, reports no
+# line as new and the quality gate passes, so a name it could mangle (non-ASCII, ${...}) must fail here instead.
+BRANCH = re.compile(r"[\w./@+#=,-]+", re.ASCII)
 GIT_DIR = ".git"
 
 
@@ -138,8 +143,6 @@ def decide(switch, event_name, event, repository):
     if event_name != PULL_REQUEST:
         raise Closed(f"pr-gate only checks pull requests and merge groups, not {event_name or 'unknown'} events")
     pull = event.get(PULL_REQUEST) or {}
-    if (pull.get("base") or {}).get("ref") != BASE:
-        raise Closed(NOT_MAIN)
     if ((pull.get("head") or {}).get("repo") or {}).get("full_name") != repository:
         raise Closed(FORK)
     return "scan", "Analysing the pull request."
@@ -154,10 +157,8 @@ def functional(path, include_readme):
     return not DOCS.fullmatch(path)
 
 
-def needs_scan(returncode, stdout, include_readme):
-    """Apply the docs-only rule to `git diff --name-only -z` output. An unknown diff always scans."""
-    if returncode != 0:
-        return True
+def needs_scan(stdout, include_readme):
+    """Apply the docs-only rule to `git diff --name-only -z` output."""
     return any(functional(path, include_readme) for path in stdout.split(b"\0") if path)
 
 
@@ -177,34 +178,54 @@ def run_git(args, cwd):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
 
 
-def pull_request_diff(workspace, base_sha, head, git, *options):
-    """Return (return code, `-z` path list) for the PR diff: the merge base of base and head, against head.
+def contains(workspace, commit, ancestor, git):
+    """True when ancestor is in commit's history. False when it isn't, or isn't in the checkout."""
+    return git(["merge-base", "--is-ancestor", ancestor, commit], workspace).returncode == 0
 
-    The scanner compares with the fetched base branch, which can be newer than
-    the event's base commit. The diff is unknown unless both give the same,
-    single merge base: otherwise it could miss a file the scanner calls changed.
+
+def starting_commit(workspace, pr, git=run_git):
+    """Return the commit the PR's own changes start from: the merge base of its head and its base branch.
+
+    The base branch is read as fetched now, as the scanner does, so a rerun sees
+    where it is today. In a stack it is the layer below, which can be rebased,
+    merged or deleted at any time. Anything but one clear starting commit fails.
     """
-    bases = [git(["merge-base", "--all", base, head], workspace) for base in (base_sha, BASE_REF)]
-    found = ascii_text(bases[0].stdout)
-    if any(base.returncode != 0 or ascii_text(base.stdout) != found for base in bases) or not SHA.fullmatch(found):
-        return 1, b""
+    if git(["rev-parse", "--verify", "--quiet", f"{ORIGIN}{pr.base}^{{commit}}"], workspace).returncode != 0:
+        raise Closed(f"the base branch {pr.base} no longer exists. It was probably merged or deleted. "
+                     "Point the pull request at an existing branch, then push to it")
+    found = ascii_text(git(["merge-base", "--all", f"{ORIGIN}{pr.base}", pr.head], workspace).stdout)
+    if not SHA.fullmatch(found):
+        raise Closed(f"the pull request and its base branch {pr.base} have no single common commit. "
+                     f"Rebase the pull request on {pr.base}, then push")
+    if found == pr.head:
+        raise Closed(f"the base branch {pr.base} already contains the pull request's head, so its own changes "
+                     "are unknown. Push a new commit, or point the pull request at another branch and push")
+    if contains(workspace, pr.head, pr.base_sha, git) and not contains(workspace, found, pr.base_sha, git):
+        # The PR was built on a commit its base branch has since dropped: the diff would include the layer below.
+        raise Closed(f"the base branch {pr.base} was rewritten after this pull request was built on it. "
+                     f"Rebase the pull request on {pr.base}, then push")
+    return found
+
+
+def pull_request_diff(workspace, start, head, git, *options):
+    """Return the `-z` path list of the PR's own changes."""
     diff = git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", *options,
-                found, head, "--"], workspace)
-    return diff.returncode, diff.stdout
+                start, head, "--"], workspace)
+    if diff.returncode != 0:
+        raise Closed(f"cannot compare the pull request head with {start}. Rerun the check")
+    return diff.stdout
 
 
-def scope(workspace, base_sha, head, include_readme, git=run_git):
+def scope(workspace, start, head, include_readme, git=run_git):
     """Return True when the PR diff needs a scan."""
-    return needs_scan(*pull_request_diff(workspace, base_sha, head, git), include_readme)
+    return needs_scan(pull_request_diff(workspace, start, head, git), include_readme)
 
 
 # Changed files only --------------------------------------------------------------------------------
 
-def changed_files(workspace, base_sha, head, git=run_git):
+def changed_files(workspace, start, head, git=run_git):
     """Return the files the PR adds or changes, or None when they can't be listed as exact scanner patterns."""
-    code, stdout = pull_request_diff(workspace, base_sha, head, git, "--diff-filter=d")
-    if code != 0:
-        return None
+    stdout = pull_request_diff(workspace, start, head, git, "--diff-filter=d")
     try:
         names = [raw.decode(UTF8) for raw in stdout.split(b"\0") if raw]
     except UnicodeDecodeError:
@@ -241,12 +262,12 @@ def below(names, roots):
 def narrow(settings, names):
     """Return settings that index only the named files, or None to scan the whole tree.
 
-    The base branch's own inclusions still apply: a file must be named and match
+    Main's own inclusions still apply: a file must be named and match
     them. Exclusions are separate settings and still win.
 
     The scanner also treats every test inclusion as an exclusion for sources, so
     a changed source file named there would not be analysed at all. Only files
-    that are tests on the base branch may be listed as test inclusions.
+    that are tests by main's settings may be listed as test inclusions.
     """
     narrowed = dict(settings)
     if INCLUSIONS in settings:
@@ -376,29 +397,35 @@ def encoded(settings):
 
 
 def render(settings):
-    lines = ["# Generated by sonar-analysis.yml pr-gate from the base branch. The PR's copy is ignored."]
+    lines = ["# Generated by sonar-analysis.yml pr-gate from main. The PR's copy is ignored."]
     lines.extend(escape(key, True) + "=" + escape(settings[key], False) for key in sorted(settings))
     return "\n".join(lines) + "\n"
 
 
-def base_properties(workspace, base_sha, git=run_git):
-    """Return the base commit's sonar-project.properties text, or None when it has none."""
-    listing = git(["ls-tree", "-z", base_sha, "--", PROPERTIES], workspace)
+def main_properties(workspace, git=run_git):
+    """Return the text of sonar-project.properties at main's tip, or None when main has none.
+
+    Never from the PR's base branch: in a stack that is the layer below, which
+    nobody has reviewed. The tip rather than the merge base with main, because
+    the author picks the merge base and could pick one with looser settings.
+    """
+    tip = ORIGIN + MAIN
+    listing = git(["ls-tree", "-z", tip, "--", PROPERTIES], workspace)
     if listing.returncode != 0:
-        raise Closed(f"base commit {base_sha} is not in the checkout")
+        raise Closed(f"{MAIN} is not in the checkout")
     entry = listing.stdout.rstrip(b"\0")
     if not entry:
         return None
     if not re.match(rb"100(?:644|755) blob ", entry):
-        raise Closed(f"{PROPERTIES} on the base branch is not a regular file")
-    blob = git(["cat-file", "blob", f"{base_sha}:{PROPERTIES}"], workspace)
+        raise Closed(f"{PROPERTIES} on {MAIN} is not a regular file")
+    blob = git(["cat-file", "blob", f"{tip}:{PROPERTIES}"], workspace)
     if blob.returncode != 0:
-        raise Closed(f"cannot read {PROPERTIES} at base commit {base_sha}")
+        raise Closed(f"cannot read {PROPERTIES} on {MAIN}")
     return blob.stdout.decode(UTF8, "replace")
 
 
 def scanner_settings(text):
-    """Return (settings for the scanner, dropped keys): the analyze defaults plus allowlisted base keys."""
+    """Return (settings for the scanner, dropped keys): the analyze defaults plus main's allowlisted keys."""
     kept, dropped = allowlisted(parse_properties(text)) if text is not None else ({}, [])
     return {**DEFAULTS, **kept}, dropped
 
@@ -414,12 +441,22 @@ def check_identity(claims, repository):
 
 
 def check_base(pull, claims, env):
+    """Return (base branch, base sha) from the event, cross-checked with the OIDC claims and the runner.
+
+    GitHub runs the workflows of a stacked PR as if it targeted the stack's
+    base, and doesn't say which of the two branches base_ref names there.
+    Either is accepted; the event's own base is the one compared with.
+    """
     base = pull.get("base") or {}
-    if env.get("GITHUB_BASE_REF") != BASE or claims.get("base_ref") != BASE or base.get("ref") != BASE:
-        raise Closed(f"pull request base is not {BASE} in the event, the OIDC claims and GITHUB_BASE_REF")
+    branch = base.get("ref") or ""
+    known = {branch, ((pull.get("stack") or {}).get("base") or {}).get("ref")} - {"", None}
+    if not known.issuperset((env.get("GITHUB_BASE_REF"), claims.get("base_ref"))):
+        raise Closed("the pull request's base branch differs between the event, the OIDC claims and GITHUB_BASE_REF")
+    if not BRANCH.fullmatch(branch):
+        raise Closed(f"the base branch name {branch!r} has characters the scanner may misread; rename the branch")
     if not SHA.fullmatch(base.get("sha") or ""):
         raise Closed("pull request event has no valid base sha")
-    return base["sha"]
+    return branch, base["sha"]
 
 
 def check_head(pull, env):
@@ -445,9 +482,9 @@ def pull_request_parameters(event, claims, env):
     match = PULL_REF.fullmatch(ref)
     if claims.get("event_name") != PULL_REQUEST or not match or int(match[1]) != number:
         raise Closed(f"OIDC ref {ref!r} is not refs/pull/{number}/merge")
-    base_sha = check_base(pull, claims, env)
+    base, base_sha = check_base(pull, claims, env)
     branch, head = check_head(pull, env)
-    return PullRequest(number, branch, BASE, base_sha, head)
+    return PullRequest(number, branch, base, base_sha, head)
 
 
 def oidc_claims(env, fetch=None):
@@ -683,12 +720,13 @@ def prepare(env, event, claims, git=run_git):
     artifact_inputs(env)
     workspace = env["GITHUB_WORKSPACE"]
     checked_out(workspace, pr.head, git)
-    if not scope(workspace, pr.base_sha, pr.head, env.get("INCLUDE_README") == "true", git):
+    start = starting_commit(workspace, pr, git)
+    if not scope(workspace, start, pr.head, env.get("INCLUDE_README") == "true", git):
         return skip(env, pr, "Documentation only or unchanged tree. Skipping SonarQube.")
-    names = changed_files(workspace, pr.base_sha, pr.head, git)
+    names = changed_files(workspace, start, pr.head, git)
     if names == []:
         return skip(env, pr, "The pull request only deletes files, so it has no code to analyse. Skipping SonarQube.")
-    settings, dropped = scanner_settings(base_properties(workspace, pr.base_sha, git))
+    settings, dropped = scanner_settings(main_properties(workspace, git))
     narrowed = None if names is None else narrow(settings, names)
     if narrowed is None:
         print("The changed files can't be passed to the scanner as exact paths. Scanning the whole tree.")
@@ -696,7 +734,7 @@ def prepare(env, event, claims, git=run_git):
         settings = narrowed
         print(f"Scanning only the {len(names)} file(s) this pull request adds or changes.")
     for key in dropped:
-        print(f"Dropping {json.dumps(key)} from the base {PROPERTIES}: not in the pr-gate allowlist.")
+        print(f"Dropping {json.dumps(key)} from main's {PROPERTIES}: not in the pr-gate allowlist.")
     raw_checkout(workspace, git)
     removed = remove_symlinks(workspace)
     if removed:

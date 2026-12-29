@@ -8,10 +8,11 @@ Org profile for [rckt corp.](https://github.com/rckt-corp).
 
 [`sonar-analysis.yml`](.github/workflows/sonar-analysis.yml) has two jobs.
 `analyze` publishes main after each push, unchanged. `pr-gate` analyses a pull
-request into main as a SonarQube pull request and fails when its quality gate
-fails. Its decision and parsing logic is in [`sonar/pr_gate.py`](sonar/pr_gate.py),
-which the workflow runs from its own revision (the OIDC claim
-`job_workflow_sha`), as main-health does.
+request's own changes as a SonarQube pull request and fails when its quality
+gate fails. The base can be any branch in the repository, so every layer of a
+stack is scanned for what that layer changes. Its decision and parsing logic is
+in [`sonar/pr_gate.py`](sonar/pr_gate.py), which the workflow runs from its own
+revision (the OIDC claim `job_workflow_sha`), as main-health does.
 
 Callers name the job `sonarqube`, so the checks are `sonarqube / analyze` and
 `sonarqube / pr-gate`:
@@ -22,8 +23,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, edited]
   merge_group:
     types: [checks_requested]
 permissions: {}
@@ -50,12 +49,10 @@ the caller and never creates `sonarqube / pr-gate`, so the required check stays
 missing and the pull request stays blocked. Don't skip the caller on pull
 requests by change detection: the gate's own docs-only filter passes those.
 
-List `types: [opened, synchronize, reopened, edited]` under `pull_request`.
-`edited` fires when a pull request's base branch changes, so a pull request
-retargeted to main gets a fresh `sonarqube / pr-gate` run instead of keeping a
-result from its old base. The `pr-gate` job itself runs for every
-`pull_request` and `merge_group` event and never skips: a pull request whose
-base isn't main fails it (`branches: [main]` above just stops those runs).
+Don't filter `pull_request` by branch. GitHub runs a `branches: [main]` workflow
+for every layer of a linked stack, but not for a pull request that was opened on
+another branch before its stack was linked. The `pr-gate` job itself runs for
+every `pull_request` and `merge_group` event and never skips.
 
 ### What it does
 
@@ -63,13 +60,12 @@ base isn't main fails it (`branches: [main]` above just stops those runs).
 | --- | --- |
 | `SONAR_PR_GATE` is `off` | Passes with a warning that names the switch. Nothing else runs. |
 | `merge_group` | Passes with a notice. The gate ran on the PR, and `sonarqube / main-health` guards the queue. No scan, no token. |
-| `pull_request` into another branch | Fails with an error. No checkout, no token. Retarget to main (`edited`) for a fresh run. |
 | `pull_request` from a fork | Fails with an error. Forks get no OIDC token, so they can't be analysed: a maintainer must push the commit to a branch in this repository and open the pull request from there. No checkout, no token. |
-| `pull_request` into main, docs only | Passes with a notice. Same docs-only rule as `analyze` (`include_readme` applies), applied to the diff from the merge base of base and head to head. If the diff can't be computed, it scans. |
-| `pull_request` into main | Scans the PR head. The job fails unless the PR quality gate is `OK`. |
+| `pull_request`, docs only | Passes with a notice. Same docs-only rule as `analyze` (`include_readme` applies), applied to the pull request's own changes. |
+| `pull_request` into any branch | Scans the files the pull request changes. The job fails unless the PR quality gate is `OK`. |
 | Any other event (for example `push`) | The job is skipped. It isn't the required check for those events. |
 
-The kill switch, merge-group, base-branch and fork decisions are made in the
+The kill switch, merge-group and fork decisions are made in the
 job's first step, before any network call, checkout or token request.
 `pr_gate.py` (`decide`) re-checks them and fails closed if it disagrees.
 
@@ -79,13 +75,51 @@ only after its own required `sonarqube / pr-gate` passed on its head, and
 
 A scan passes `sonar.pullrequest.key` (the event's PR number, which must
 match the OIDC `ref` `refs/pull/<n>/merge`), `sonar.pullrequest.branch`
-(`github.head_ref`), `sonar.pullrequest.base` (`main`, checked in the event,
-the OIDC claims and `GITHUB_BASE_REF`), `sonar.scm.revision` (the PR head),
+(`github.head_ref`), `sonar.pullrequest.base` (the event's base branch, checked
+against the OIDC claims and `GITHUB_BASE_REF`), `sonar.scm.revision` (the PR head),
 `sonar.projectKey` and `sonar.qualitygate.wait=true` with a 900 second
 timeout. Private repositories get a pr-scope project token from the broker,
 revoked on exit. Public repositories use `project_token`. The step summary
 links `https://sonarqube.rckt.tech/dashboard?id=<key>&pullRequest=<n>` and
 shows the gate status.
+
+### Stacked pull requests
+
+A pull request's own changes are the diff from the merge base of its head and
+its base branch to its head. In a stack the base is the layer below. The gate
+never needs `github.event.pull_request.stack`: a pull request opened before its
+stack was linked doesn't have it, and a rerun replays the same event.
+
+The base branch is read as it is when the job runs, so a rerun sees where it is
+now. The check fails, and says what to do, when there is no clear diff:
+
+| The base branch | Recovery |
+| --- | --- |
+| No longer exists (merged or deleted) | GitHub moves the pull request to the stack's base. Push to it. |
+| Was rewritten after the pull request was built on it | Rebase the pull request and push. `gh stack rebase` or **Rebase stack** does this. |
+| Has no single common commit with the pull request | Rebase and push. |
+| Already contains the pull request's head | Push a new commit. |
+
+New commits on the layer below don't matter: the diff stays the same. After the
+layer below merges, GitHub rebases the next one onto the stack's base. That is a
+push, so it gets a fresh run against its new base.
+
+SonarQube only ever analyses main as a branch, so it doesn't know the layer
+below. Our server runs Community Build with the community branch plugin. For an
+unknown base the plugin uses main as the reference branch and keeps the given
+name for the git comparison. The scanner then takes the changed lines from
+`git diff <merge base>`, and the server reports only issues on those lines. This
+comes from reading the source (plugin 26.12.0, scanner engine 26.4, server
+26.9), not from a live scan of a stack.
+
+If the scanner can't find the base branch in git it only logs a warning, marks
+no line as new, and the quality gate passes. The gate therefore checks first
+that the branch exists, and refuses a base branch name with characters other
+than ASCII letters, digits and `_ . / @ + # = , -`.
+
+Known gap: changing a pull request's base doesn't rerun CI. Its result then
+still describes the changes against the old base, until the next push. The full
+scan of main after the merge is the backstop.
 
 ### Pull request code is data
 
@@ -117,8 +151,8 @@ shows the gate status.
   file and fails unless it matches its committed blob.
 - SCM exclusions are off (`-Dsonar.scm.exclusions.disabled=true`). The
   scanner would otherwise skip files that `.gitignore` names, and a PR could
-  add a `.gitignore` that hides its own code. Exclusions come only from the
-  base-derived `sonar.exclusions`.
+  add a `.gitignore` that hides its own code. Exclusions come only from main's
+  `sonar.exclusions`.
 - A branch name containing `${` fails the check, because the scanner expands
   placeholders.
 - The scanner gets only `PATH`, locale, `JAVA_HOME`, proxy variables, its
@@ -126,13 +160,12 @@ shows the gate status.
   `SONARQUBE_SCANNER_PARAMS`, `sonar.*` or OIDC value reaches it. Its output
   can't issue workflow commands.
 
-### Scanner settings come from the base branch
+### Scanner settings come from main
 
 The scanner gets `-Dproject.settings=<file in $RUNNER_TEMP>`, so it never
 reads the PR's `sonar-project.properties`. That file holds the defaults
 `analyze` writes (`sonar.sources=.` and its exclusions), overridden by these
-keys from the base commit's `sonar-project.properties`
-(`git cat-file blob <base sha>:sonar-project.properties`):
+keys from `sonar-project.properties` at main's tip:
 
 - `sonar.sources`, `sonar.tests`, `sonar.inclusions`, `sonar.exclusions`,
   `sonar.test.inclusions`, `sonar.test.exclusions`,
@@ -150,20 +183,27 @@ dropped and logged, for example `sonar.projectKey`, `sonar.host.url`,
 `sonar-project.properties` therefore can't widen its own exclusions. The
 change takes effect on PRs after it merges.
 
+They never come from the base branch of a stacked pull request: the layer below
+is unreviewed. They come from main's tip, not from the commit where the pull
+request left main, because the author chooses that commit and could choose an
+old one with looser settings.
+
 ### Failure modes (all fail closed)
 
 - Broker or SonarQube unreachable, a scanner error, or a gate timeout: fails.
 - The PR number, base or head branch disagree between the event, the OIDC
   claims and the runner: fails.
-- The base commit is missing from the checkout, or the base
-  `sonar-project.properties` is malformed: fails.
+- The pull request's own changes can't be worked out (see Stacked pull
+  requests), or main's `sonar-project.properties` is malformed: fails.
 - A missing OIDC token (the caller didn't grant `id-token: write`): fails.
-- A pull request into a branch other than main, or from a fork: fails.
+- A pull request from a fork: fails.
 - A coverage artifact that would overwrite a file, create a tracked or
   protected path, or change a tracked file: fails.
 
 ### Known limits
 
+- Changing a pull request's base doesn't rerun the scan (see Stacked pull
+  requests).
 - A same-repository pull request can edit its own caller workflow, for
   example to drop the `sonarqube` job or repin it. Org-level required
   workflows would close that; the decision belongs to RCK-2052.
