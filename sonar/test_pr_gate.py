@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 import pr_gate as pg
@@ -62,7 +63,7 @@ class Repository:
     def __init__(self, base_files, head_files):
         self.temp = tempfile.TemporaryDirectory()
         self.path = self.temp.name
-        git(self.path, "init", "-q", "-b", "main")
+        git(self.path, "init", "-q", "-b", "local")  # the real checkout has no local branches
         self.write(base_files)
         git(self.path, "add", "-A")
         git(self.path, "commit", "-q", "--allow-empty", "-m", "base")
@@ -74,9 +75,20 @@ class Repository:
         git(self.path, "commit", "-q", "--allow-empty", "-m", "head")
         self.head = git(self.path, "rev-parse", "HEAD")
 
-    def fetched(self, commit):
-        """Set what the checkout fetched as the base branch."""
-        git(self.path, "update-ref", "refs/remotes/origin/main", commit)
+    def fetched(self, commit, branch="main"):
+        """Set what the checkout fetched as a branch."""
+        git(self.path, "update-ref", f"refs/remotes/origin/{branch}", commit)
+
+    def commit(self, files, message="change"):
+        """Commit files on the current branch and return the commit."""
+        self.write(files)
+        git(self.path, "add", "-A")
+        git(self.path, "commit", "-q", "--allow-empty", "-m", message)
+        return git(self.path, "rev-parse", "HEAD")
+
+    def start(self, head=None, base="main", base_sha=None):
+        """Return the commit the pull request's own changes start from."""
+        return pg.starting_commit(self.path, pg.PullRequest(7, "feature/x", base, base_sha or self.base, head or self.head))
 
     def write(self, files):
         for name, content in files.items():
@@ -115,16 +127,22 @@ class Decide(unittest.TestCase):
         self.assertIn("no OIDC token", pg.FORK)
         self.assertIn("maintainer must push the commit to a branch in this repository", pg.FORK)
 
-    def test_other_events_and_bases_fail_closed(self):
+    def test_other_events_fail_closed(self):
         pull = event()
+        for name in ("push", "pull_request_target", ""):
+            with self.subTest(name=name), self.assertRaises(pg.Closed):
+                pg.decide(None, name, pull, REPO)
         with self.assertRaises(pg.Closed):
-            pg.decide(None, "push", pull, REPO)
-        with self.assertRaises(pg.Closed):
-            pg.decide(None, "pull_request_target", pull, REPO)
-        for pull in (event(base="develop"), event(base="develop", head_repo="evil/app"), {}):
-            with self.subTest(pull=pull), self.assertRaises(pg.Closed) as caught:
-                pg.decide(None, "pull_request", pull, REPO)
-            self.assertEqual(str(caught.exception), pg.NOT_MAIN)
+            pg.decide(None, "pull_request", {}, REPO)
+
+    def test_any_base_branch_is_scanned_but_never_a_fork(self):
+        for base in ("main", "feature/lower", "release/1.x"):
+            with self.subTest(base=base):
+                self.assertEqual(pg.decide(None, "pull_request", event(base=base), REPO)[0], "scan")
+                fork = event(base=base, head_repo="evil/app")
+                with self.assertRaises(pg.Closed) as caught:
+                    pg.decide(None, "pull_request", fork, REPO)
+                self.assertEqual(str(caught.exception), pg.FORK)
 
 
 class Scope(unittest.TestCase):
@@ -139,10 +157,9 @@ class Scope(unittest.TestCase):
         self.assertTrue(pg.functional(b"readme.MD", True))
 
     def test_needs_scan(self):
-        self.assertTrue(pg.needs_scan(128, b"", False))
-        self.assertFalse(pg.needs_scan(0, b"", False))
-        self.assertFalse(pg.needs_scan(0, b"docs/a.md\0LICENSE\0", False))
-        self.assertTrue(pg.needs_scan(0, b"docs/a.md\0main.go\0", False))
+        self.assertFalse(pg.needs_scan(b"", False))
+        self.assertFalse(pg.needs_scan(b"docs/a.md\0LICENSE\0", False))
+        self.assertTrue(pg.needs_scan(b"docs/a.md\0main.go\0", False))
 
     def test_docs_only_pr_skips(self):
         repo = Repository({"main.go": "package main\n"}, {"docs/guide.md": "# Guide\n", "README.md": "x\n"})
@@ -158,18 +175,20 @@ class Scope(unittest.TestCase):
     def test_diff_is_against_the_merge_base(self):
         repo = Repository({"main.go": "package main\n"}, {"docs/a.md": "a\n"})
         self.addCleanup(repo.close)
-        git(repo.path, "checkout", "-q", "main")
+        git(repo.path, "checkout", "-q", "local")
         Path(repo.path, "other.go").write_text("package main\n")
         git(repo.path, "add", "-A")
         git(repo.path, "commit", "-q", "-m", "main moved on")
         moved = git(repo.path, "rev-parse", "HEAD")
         repo.fetched(moved)
-        self.assertFalse(pg.scope(repo.path, moved, repo.head, False))
+        for base_sha in (repo.base, moved):
+            self.assertEqual(repo.start(base_sha=base_sha), repo.base)
 
-    def test_unknown_diff_scans(self):
+    def test_unknown_diff_fails_closed(self):
         repo = Repository({"a.md": "a"}, {"docs/a.md": "a"})
         self.addCleanup(repo.close)
-        self.assertTrue(pg.scope(repo.path, "d" * 40, repo.head, False))
+        with self.assertRaises(pg.Closed):
+            pg.scope(repo.path, "d" * 40, repo.head, False)
 
     def test_pr_cannot_run_external_diff_or_textconv(self):
         marker = Path(tempfile.mkdtemp(), "ran")
@@ -213,39 +232,23 @@ class ChangedFiles(unittest.TestCase):
         names = ["(tabs)/[id].tsx", "+html.tsx", "@types/a b.d.ts", "_a-b.py", ".github/x.yml", "a"]
         self.assertEqual(self.changed({"x.go": "x"}, dict.fromkeys(names, "y")), sorted(names, key=str.encode))
 
-    def test_a_base_branch_newer_than_the_event_gives_none(self):
+    def test_a_merged_newer_base_counts_from_the_newer_commit(self):
         # The PR merged main, then undid a fix main had made. Against the event's older base, auth.go looks unchanged.
         repo = Repository({"auth.go": "bad\n"}, {"new.go": "new\n"})
         self.addCleanup(repo.close)
-        git(repo.path, "checkout", "-q", "main")
-        repo.write({"auth.go": "good\n"})
-        git(repo.path, "commit", "-q", "-am", "fix")
-        fixed = git(repo.path, "rev-parse", "HEAD")
+        git(repo.path, "checkout", "-q", "local")
+        fixed = repo.commit({"auth.go": "good\n"}, "fix")
         git(repo.path, "checkout", "-q", "feature/x")
-        git(repo.path, "merge", "-q", "--no-edit", "main")
-        repo.write({"auth.go": "bad\n"})
-        git(repo.path, "commit", "-q", "-am", "undo")
-        head = git(repo.path, "rev-parse", "HEAD")
+        git(repo.path, "merge", "-q", "--no-edit", "local")
+        head = repo.commit({"auth.go": "bad\n"}, "undo")
         self.assertEqual(pg.changed_files(repo.path, repo.base, head), ["new.go"])
         repo.fetched(fixed)
-        self.assertIsNone(pg.changed_files(repo.path, repo.base, head))
-        self.assertTrue(pg.scope(repo.path, repo.base, head, False))
+        self.assertEqual(repo.start(head), fixed)
         self.assertEqual(pg.changed_files(repo.path, fixed, head), ["auth.go", "new.go"])
-
-    def test_unfetched_base_branch_gives_none(self):
-        repo = Repository({"a.go": "a"}, {"a.go": "b"})
-        self.addCleanup(repo.close)
-        git(repo.path, "update-ref", "-d", "refs/remotes/origin/main")
-        self.assertIsNone(pg.changed_files(repo.path, repo.base, repo.head))
-
-    def test_unknown_diff_gives_none(self):
-        repo = Repository({"a.go": "a"}, {"a.go": "b"})
-        self.addCleanup(repo.close)
-        self.assertIsNone(pg.changed_files(repo.path, "d" * 40, repo.head))
 
     def test_undecodable_names_give_none(self):
         def latin1(args, cwd):
-            return subprocess.CompletedProcess(args, 0, b"a" * 40 if args[0] == "merge-base" else b"\xe9.go\0", b"")
+            return subprocess.CompletedProcess(args, 0, b"\xe9.go\0", b"")
 
         self.assertIsNone(pg.changed_files("/unused", "a" * 40, "b" * 40, latin1))
 
@@ -366,36 +369,57 @@ class Properties(unittest.TestCase):
         self.assertTrue(rendered.isascii())
         self.assertEqual(pg.parse_properties(rendered), settings)
 
-    def test_base_file_comes_from_the_base_commit(self):
+    def test_settings_come_from_main(self):
         repo = Repository({"sonar-project.properties": "sonar.sources=src\nsonar.exclusions=gen/**\n"},
                           {"sonar-project.properties": "sonar.sources=src\nsonar.exclusions=**/*\n"})
         self.addCleanup(repo.close)
-        text = pg.base_properties(repo.path, repo.base)
+        text = pg.main_properties(repo.path)
         self.assertEqual(pg.scanner_settings(text)[0]["sonar.exclusions"], "gen/**")
 
-    def test_missing_base_file_and_missing_base_commit(self):
+    def test_missing_file_and_missing_main(self):
         repo = Repository({"a.go": "package a\n"}, {"sonar-project.properties": "sonar.exclusions=**/*\n"})
         self.addCleanup(repo.close)
-        self.assertIsNone(pg.base_properties(repo.path, repo.base))
+        self.assertIsNone(pg.main_properties(repo.path))
+        git(repo.path, "update-ref", "-d", "refs/remotes/origin/main")
         with self.assertRaises(pg.Closed):
-            pg.base_properties(repo.path, "d" * 40)
+            pg.main_properties(repo.path)
 
-    def test_base_file_must_be_a_regular_file(self):
+    def test_settings_must_be_a_regular_file(self):
         repo = Repository({"target": "sonar.sources=.\n"}, {})
         self.addCleanup(repo.close)
-        git(repo.path, "checkout", "-q", "main")
+        git(repo.path, "checkout", "-q", "local")
         os.symlink("target", Path(repo.path, "sonar-project.properties"))
         git(repo.path, "add", "-A")
         git(repo.path, "commit", "-q", "-m", "link")
-        head = git(repo.path, "rev-parse", "HEAD")
+        repo.fetched(git(repo.path, "rev-parse", "HEAD"))
         with self.assertRaises(pg.Closed):
-            pg.base_properties(repo.path, head)
+            pg.main_properties(repo.path)
 
 
 class PullRequestParameters(unittest.TestCase):
     def test_cross_checked_parameters(self):
         found = pg.pull_request_parameters(event(), claims(), runner_env())
         self.assertEqual(found, pg.PullRequest(7, "feature/x", "main", "a" * 40, "b" * 40))
+
+    def test_a_layer_of_a_stack_keeps_its_own_base(self):
+        # GitHub doesn't say whether base_ref names the layer below or the stack's base, so both are accepted.
+        stack = {"number": 3, "size": 2, "position": 2, "base": {"ref": "main", "sha": "e" * 40}}
+        for reported, extra in (("feature/lower", None), ("feature/lower", stack), ("main", stack)):
+            with self.subTest(reported=reported, stack=bool(extra)):
+                pull = event(base="feature/lower")
+                if extra:
+                    pull["pull_request"]["stack"] = extra
+                found = pg.pull_request_parameters(pull, claims(base_ref=reported), runner_env(GITHUB_BASE_REF=reported))
+                self.assertEqual(found.base, "feature/lower")
+
+    def test_base_branches_that_disagree_or_could_be_misread_fail_closed(self):
+        with_stack = event(base="feature/lower")
+        with_stack["pull_request"]["stack"] = {"base": {"ref": "main"}}
+        cases = [(event(base="feature/lower"), "main"), (with_stack, "other"), (with_stack, None), (event(base=None), None)]
+        cases += [(event(base=name), name) for name in ("", "caf\u00e9", "a${env.X}", "a b", "a\nb", "a\\b", "a%0Ab")]
+        for pull, reported in cases:
+            with self.subTest(pull=pull["pull_request"]["base"], reported=reported), self.assertRaises(pg.Closed):
+                pg.pull_request_parameters(pull, claims(base_ref=reported), runner_env(GITHUB_BASE_REF=reported))
 
     def test_mismatches_fail_closed(self):
         cases = [
@@ -743,6 +767,117 @@ class Prepare(unittest.TestCase):
             pg.prepare(env, pull, oidc, no_git)
 
 
+LOWER = "feature/lower"
+SETTINGS = "sonar-project.properties"
+
+
+class Stack(unittest.TestCase):
+    """main <- feature/lower <- feature/x: the pull request is the upper layer."""
+
+    def setUp(self):
+        self.repo = Repository({SETTINGS: "sonar.sources=.\nsonar.exclusions=gen/**\n", "a.go": "package a\n"}, {})
+        self.addCleanup(self.repo.close)
+        # The unreviewed lower layer tries to exclude everything above it.
+        self.lower = self.repo.commit({"lower.go": "package a\n", SETTINGS: "sonar.exclusions=**/*\n"}, "lower")
+        self.repo.fetched(self.lower, LOWER)
+
+    def prepare(self, head, base_sha=None, base=LOWER):
+        pull = event(base=base, base_sha=base_sha or self.lower, head_sha=head)
+        env = runner_env(GITHUB_WORKSPACE=self.repo.path, GITHUB_BASE_REF=base)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            return pg.prepare(env, pull, claims(base_ref=base)), out.getvalue()
+
+    def settings(self, found):
+        return pg.parse_properties(base64.b64decode(found["properties"]).decode())
+
+    def refused(self, head, words, **options):
+        with self.assertRaises(pg.Closed) as caught:
+            self.prepare(head, **options)
+        self.assertIn(words, str(caught.exception))
+        self.assertIn("push", str(caught.exception))
+
+    def test_a_layer_scans_only_its_own_changes_with_settings_from_main(self):
+        found, _ = self.prepare(self.repo.commit({"upper.go": "package a\n"}, "upper"))
+        self.assertEqual((found["scan"], found["base"]), ("true", LOWER))
+        settings = self.settings(found)
+        self.assertEqual(settings["sonar.inclusions"], "upper.go,**/go.mod")
+        self.assertEqual(settings["sonar.exclusions"], "gen/**")
+
+    def test_a_docs_only_layer_skips_even_above_code(self):
+        found, out = self.prepare(self.repo.commit({"docs/a.md": "a\n"}, "docs"))
+        self.assertEqual(found, {"scan": "false"})
+        self.assertIn("Documentation only", out)
+
+    def test_a_lower_layer_that_only_moved_ahead_changes_nothing(self):
+        upper = self.repo.commit({"upper.go": "package a\n"}, "upper")
+        git(self.repo.path, "checkout", "-q", "-B", "moved", self.lower)
+        self.repo.fetched(self.repo.commit({"more.go": "package a\n"}, "more"), LOWER)
+        git(self.repo.path, "checkout", "-q", "--detach", upper)
+        self.assertEqual(self.settings(self.prepare(upper)[0])["sonar.inclusions"], "upper.go,**/go.mod")
+
+    def test_a_rewritten_lower_layer_fails_until_the_upper_one_is_rebased(self):
+        upper = self.repo.commit({"upper.go": "package a\n"}, "upper")
+        git(self.repo.path, "checkout", "-q", "-B", "rewritten", self.repo.base)
+        rewritten = self.repo.commit({"lower.go": "package a // v2\n"}, "lower again")
+        self.repo.fetched(rewritten, LOWER)
+        git(self.repo.path, "checkout", "-q", "--detach", upper)
+        self.refused(upper, "was rewritten")
+        git(self.repo.path, "checkout", "-q", "--detach", rewritten)
+        rebased = self.repo.commit({"upper.go": "package a\n"}, "upper again")
+        # The new event can still name the old base commit, or one the checkout no longer has.
+        for base_sha in (rewritten, self.lower, "d" * 40):
+            with self.subTest(base_sha=base_sha):
+                settings = self.settings(self.prepare(rebased, base_sha=base_sha)[0])
+                self.assertEqual(settings["sonar.inclusions"], "upper.go,**/go.mod")
+
+    def test_a_deleted_lower_layer_fails_until_the_upper_one_moves_to_main(self):
+        upper = self.repo.commit({"upper.go": "package a\n"}, "upper")
+        git(self.repo.path, "update-ref", "-d", f"refs/remotes/origin/{LOWER}")
+        self.refused(upper, "no longer exists")
+        # GitHub squashed the lower layer into main and rebased the upper one onto it.
+        git(self.repo.path, "checkout", "-q", "--detach", self.repo.base)
+        merged = self.repo.commit({"lower.go": "package a\n"}, "lower (#6)")
+        self.repo.fetched(merged)
+        rebased = self.repo.commit({"upper.go": "package a\n"}, "upper")
+        found, _ = self.prepare(rebased, base="main", base_sha=merged)
+        self.assertEqual(found["base"], "main")
+        self.assertEqual(self.settings(found)["sonar.inclusions"], "upper.go,**/go.mod")
+
+    def test_a_base_name_that_also_means_another_branch_fails(self):
+        upper = self.repo.commit({"upper.go": "package a\n"}, "upper")
+        # The scanner also reads origin/foo as the branch foo, which could already hold the pull request's code.
+        self.repo.fetched(self.lower, "origin/foo")
+        self.prepare(upper, base="origin/foo")
+        for other in ("refs/remotes/origin/foo", "refs/heads/origin/foo", "refs/remotes/upstream/origin/foo"):
+            with self.subTest(other=other):
+                git(self.repo.path, "update-ref", other, upper)
+                with self.assertRaisesRegex(pg.Closed, "also names another branch"):
+                    self.prepare(upper, base="origin/foo")
+                git(self.repo.path, "update-ref", "-d", other)
+
+    def test_a_base_that_already_contains_the_head_fails(self):
+        upper = self.repo.commit({"upper.go": "package a\n"}, "upper")
+        self.repo.fetched(upper, LOWER)
+        self.refused(upper, "already contains")
+
+    def test_unrelated_or_criss_cross_history_fails(self):
+        upper = self.repo.commit({"upper.go": "package a\n"}, "upper")
+        git(self.repo.path, "checkout", "-q", "--orphan", "unrelated")
+        self.repo.fetched(self.repo.commit({}, "unrelated"), LOWER)
+        git(self.repo.path, "checkout", "-q", "--detach", upper)
+        self.refused(upper, "no single common commit")
+        # Both layers merged the same newer main on their own.
+        git(self.repo.path, "checkout", "-q", "--detach", self.repo.base)
+        newer = self.repo.commit({"b.go": "package a\n"}, "newer main")
+        heads = []
+        for commit in (self.lower, upper):
+            git(self.repo.path, "checkout", "-q", "--detach", commit)
+            git(self.repo.path, "merge", "-q", "--no-edit", newer)
+            heads.append(git(self.repo.path, "rev-parse", "HEAD"))
+        self.repo.fetched(heads[0], LOWER)
+        self.refused(heads[1], "no single common commit")
+
+
 class Main(unittest.TestCase):
     def test_main_writes_outputs_and_fails_closed(self):
         repo = Repository({"a.go": "package a\n"}, {"b.go": "package a\n"})
@@ -794,13 +929,30 @@ class Workflow(unittest.TestCase):
         self.assertEqual(condition, "${{ always() && github.repository_owner_id == '166522482' && "
                                     "(github.event_name == 'merge_group' || github.event_name == 'pull_request') }}")
 
-    def test_decision_step_fails_other_bases_and_forks(self):
+    def decision(self, **changes):
+        """Run the decision step and return (exit code, step outputs, log)."""
         step = self.decision_step()
-        self.assertIn('"$EVENT_NAME" != pull_request || "$BASE_REF" != main', step)
-        self.assertIn('"$HEAD_REPO" != "$GITHUB_REPOSITORY"', step)
-        for message in (pg.NOT_MAIN, pg.FORK):
-            self.assertIn(f'kind=error\n            message="{message}"', step)
-        self.assertIn('[[ "$kind" != error ]] || exit 1', step)
+        script = textwrap.dedent(step[step.index("        run: |\n", step.index("id: decide")) + len("        run: |\n"):])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, "output")
+            env = {"PATH": "/usr/bin:/bin", "GATE_OFF": "false", "EVENT_NAME": "pull_request", "HEAD_REPO": REPO,
+                   "GITHUB_REPOSITORY": REPO, "GITHUB_OUTPUT": str(output),
+                   "GITHUB_STEP_SUMMARY": str(Path(directory, "summary")), **changes}
+            result = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+            return result.returncode, output.read_text(), result.stdout
+
+    def test_decision_step_scans_any_base_and_fails_forks(self):
+        for base in ("main", "feature/lower"):
+            self.assertEqual(self.decision(BASE_REF=base, GITHUB_BASE_REF=base)[:2], (0, "scan=true\n"))
+        self.assertEqual(self.decision(EVENT_NAME="merge_group")[:2], (0, "scan=false\n"))
+        self.assertEqual(self.decision(EVENT_NAME="push")[:2], (1, "scan=false\n"))
+        code, output, log = self.decision(HEAD_REPO="evil/app", GITHUB_BASE_REF="feature/lower")
+        self.assertEqual((code, output), (1, "scan=false\n"))
+        self.assertIn(pg.FORK, log)
+
+    def test_decision_step_uses_no_network_token_or_stack_field(self):
+        step = self.decision_step()
+        self.assertNotIn("pull_request.stack", self.pr_gate())
         self.assertNotIn("curl", step)
         self.assertNotIn("ACTIONS_ID_TOKEN", step)
 

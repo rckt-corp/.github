@@ -174,7 +174,8 @@ jobs:
   pr-gate:
     # Callers name their job `sonarqube`, so this check is `sonarqube / pr-gate`.
     # The pull request's tree is untrusted data: no PR code runs here, and the
-    # scanner settings come only from the base branch.
+    # scanner settings come only from main. The base can be any branch, such as
+    # the layer below in a stack: only the pull request's own changes are scanned.
     # Runs for every pull request and merge group: a skipped required check
     # counts as passing, so unsupported cases fail in the decision step instead.
     # always() keeps it running when a job the caller needs failed or was
@@ -196,12 +197,11 @@ jobs:
         run: |
           echo "::error title=sonarqube / pr-gate::The workflow run was cancelled, so the pull request was not analysed. Rerun it."
           exit 1
-      - name: Honour the kill switch and merge groups, and refuse other bases and forks
+      - name: Honour the kill switch and merge groups, and refuse forks
         id: decide
         env:
           GATE_OFF: ${{ vars.SONAR_PR_GATE == 'off' }}
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           # Runs before any network call, checkout or token request.
@@ -212,9 +212,9 @@ jobs:
           elif [[ "$EVENT_NAME" == merge_group ]]; then
             kind=notice
             message='The PR-level gate ran on the pull request; sonarqube / main-health guards the merge queue. Passing without analysis.'
-          elif [[ "$EVENT_NAME" != pull_request || "$BASE_REF" != main ]]; then
+          elif [[ "$EVENT_NAME" != pull_request ]]; then
             kind=error
-            message="pr-gate only analyses pull requests into main; this pull request targets another branch."
+            message="pr-gate only checks pull requests and merge groups."
           elif [[ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
             kind=error
             message="Pull requests from forks can't be analysed: they get no OIDC token. A maintainer must push the commit to a branch in this repository and open the pull request from there."
@@ -235,7 +235,7 @@ jobs:
           persist-credentials: false
           lfs: false
           submodules: false
-      - name: Cross-check the pull request and build scanner settings from the base branch
+      - name: Cross-check the pull request and build scanner settings from main
         if: steps.decide.outputs.scan == 'true'
         id: prepare
         env:
@@ -372,7 +372,7 @@ jobs:
           # Written after the artifacts are placed and outside the checkout: the
           # scanner never reads the pull request's own sonar-project.properties.
           # SCM exclusions are off, so a .gitignore in the PR can't hide its own
-          # files; exclusions come only from the base-derived sonar.exclusions.
+          # files; exclusions come only from main's sonar.exclusions.
           work="$(mktemp -d "$RUNNER_TEMP/sonar-pr-scan.XXXXXX")"
           settings="$work/sonar-project.properties"
           base64 -d <<<"$PROPERTIES" > "$settings"
