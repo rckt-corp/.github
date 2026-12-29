@@ -418,8 +418,9 @@ class PullRequestParameters(unittest.TestCase):
         cases = [(event(base="feature/lower"), "main"), (with_stack, "other"), (with_stack, None), (event(base=None), None)]
         cases += [(event(base=name), name) for name in ("", "caf\u00e9", "a${env.X}", "a b", "a\nb", "a\\b", "a%0Ab")]
         for pull, reported in cases:
+            oidc, env = claims(base_ref=reported), runner_env(GITHUB_BASE_REF=reported)
             with self.subTest(pull=pull["pull_request"]["base"], reported=reported), self.assertRaises(pg.Closed):
-                pg.pull_request_parameters(pull, claims(base_ref=reported), runner_env(GITHUB_BASE_REF=reported))
+                pg.pull_request_parameters(pull, oidc, env)
 
     def test_mismatches_fail_closed(self):
         cases = [
