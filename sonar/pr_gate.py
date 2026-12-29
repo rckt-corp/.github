@@ -35,6 +35,8 @@ ANALYSIS = "rckt-corp/.github/.github/workflows/sonar-analysis.yml@"
 MAIN = "main"
 # Where the checkout keeps the fetched branches, and where the scanner looks for sonar.pullrequest.base.
 ORIGIN = "refs/remotes/origin/"
+# Other places the scanner looks for that name. A branch foo would answer for a base called origin/foo.
+ALIASES = ("refs/heads/", "refs/remotes/", "refs/remotes/upstream/")
 PULL_REQUEST = "pull_request"
 SHA = re.compile(r"[0-9a-f]{40}")
 PULL_REF = re.compile(r"refs/pull/(\d{1,10})/merge")
@@ -193,6 +195,9 @@ def starting_commit(workspace, pr, git=run_git):
     if git(["rev-parse", "--verify", "--quiet", f"{ORIGIN}{pr.base}^{{commit}}"], workspace).returncode != 0:
         raise Closed(f"the base branch {pr.base} no longer exists. It was probably merged or deleted. "
                      "Point the pull request at an existing branch, then push to it")
+    if any(git(["show-ref", "--verify", "--quiet", other + pr.base], workspace).returncode == 0 for other in ALIASES):
+        raise Closed(f"the base branch name {pr.base} also names another branch in the checkout, so the scanner "
+                     "could compare with the wrong one. Rename the base branch")
     found = ascii_text(git(["merge-base", "--all", f"{ORIGIN}{pr.base}", pr.head], workspace).stdout)
     if not SHA.fullmatch(found):
         raise Closed(f"the pull request and its base branch {pr.base} have no single common commit. "

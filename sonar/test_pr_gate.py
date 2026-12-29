@@ -63,7 +63,7 @@ class Repository:
     def __init__(self, base_files, head_files):
         self.temp = tempfile.TemporaryDirectory()
         self.path = self.temp.name
-        git(self.path, "init", "-q", "-b", "main")
+        git(self.path, "init", "-q", "-b", "local")  # the real checkout has no local branches
         self.write(base_files)
         git(self.path, "add", "-A")
         git(self.path, "commit", "-q", "--allow-empty", "-m", "base")
@@ -175,7 +175,7 @@ class Scope(unittest.TestCase):
     def test_diff_is_against_the_merge_base(self):
         repo = Repository({"main.go": "package main\n"}, {"docs/a.md": "a\n"})
         self.addCleanup(repo.close)
-        git(repo.path, "checkout", "-q", "main")
+        git(repo.path, "checkout", "-q", "local")
         Path(repo.path, "other.go").write_text("package main\n")
         git(repo.path, "add", "-A")
         git(repo.path, "commit", "-q", "-m", "main moved on")
@@ -236,10 +236,10 @@ class ChangedFiles(unittest.TestCase):
         # The PR merged main, then undid a fix main had made. Against the event's older base, auth.go looks unchanged.
         repo = Repository({"auth.go": "bad\n"}, {"new.go": "new\n"})
         self.addCleanup(repo.close)
-        git(repo.path, "checkout", "-q", "main")
+        git(repo.path, "checkout", "-q", "local")
         fixed = repo.commit({"auth.go": "good\n"}, "fix")
         git(repo.path, "checkout", "-q", "feature/x")
-        git(repo.path, "merge", "-q", "--no-edit", "main")
+        git(repo.path, "merge", "-q", "--no-edit", "local")
         head = repo.commit({"auth.go": "bad\n"}, "undo")
         self.assertEqual(pg.changed_files(repo.path, repo.base, head), ["new.go"])
         repo.fetched(fixed)
@@ -387,7 +387,7 @@ class Properties(unittest.TestCase):
     def test_settings_must_be_a_regular_file(self):
         repo = Repository({"target": "sonar.sources=.\n"}, {})
         self.addCleanup(repo.close)
-        git(repo.path, "checkout", "-q", "main")
+        git(repo.path, "checkout", "-q", "local")
         os.symlink("target", Path(repo.path, "sonar-project.properties"))
         git(repo.path, "add", "-A")
         git(repo.path, "commit", "-q", "-m", "link")
@@ -842,6 +842,18 @@ class Stack(unittest.TestCase):
         found, _ = self.prepare(rebased, base="main", base_sha=merged)
         self.assertEqual(found["base"], "main")
         self.assertEqual(self.settings(found)["sonar.inclusions"], "upper.go,**/go.mod")
+
+    def test_a_base_name_that_also_means_another_branch_fails(self):
+        upper = self.repo.commit({"upper.go": "package a\n"}, "upper")
+        # The scanner also reads origin/foo as the branch foo, which could already hold the pull request's code.
+        self.repo.fetched(self.lower, "origin/foo")
+        self.prepare(upper, base="origin/foo")
+        for other in ("refs/remotes/origin/foo", "refs/heads/origin/foo", "refs/remotes/upstream/origin/foo"):
+            with self.subTest(other=other):
+                git(self.repo.path, "update-ref", other, upper)
+                with self.assertRaisesRegex(pg.Closed, "also names another branch"):
+                    self.prepare(upper, base="origin/foo")
+                git(self.repo.path, "update-ref", "-d", other)
 
     def test_a_base_that_already_contains_the_head_fails(self):
         upper = self.repo.commit({"upper.go": "package a\n"}, "upper")
