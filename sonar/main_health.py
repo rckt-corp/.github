@@ -20,6 +20,10 @@ MAINTAINER_ROLES = frozenset({"admin", "maintain"})
 # The broker's main-scope SonarQube login. The broker already sets `reason` for
 # any other submitter; checking both means neither check alone can be skipped.
 MAIN_LOGIN = "sonar-ci-main"
+PUBLIC_SCANNER = "protected SonarQube main workflow"
+PUBLIC_REPOSITORIES = frozenset({"rckt-corp/.github", "rckt-corp/offtime-releases"})
+PUBLIC_WORKFLOW = ".github/workflows/sonar-main.yml"
+PUBLIC_STEP = "Publish this commit and wait for its quality gate"
 DASHBOARD = "https://sonarqube.rckt.tech/dashboard?id="
 BROKER = "https://sonar-ci.sonarqube.svc.cluster.local:8443/gate"
 AUDIENCE = "rckt-sonar-ci"
@@ -91,6 +95,31 @@ class GitHub:
             url += "?" + urllib.parse.urlencode(query)
         return fetch(urllib.request.Request(url, headers=self.headers))
 
+    def public_gate(self):
+        if self.repository not in PUBLIC_REPOSITORIES:
+            raise Closed("repository is outside the public Sonar policy")
+        payload = self.get("actions/workflows/sonar-main.yml/runs", per_page=1,
+                           branch="main", event="push", status="completed")
+        runs = (payload or {}).get("workflow_runs")
+        if not isinstance(runs, list) or not runs or not isinstance(runs[0], dict):
+            raise Closed("no completed SonarQube main workflow")
+        run = runs[0]
+        revision, run_id = main_scan_identity(run, self.repository)
+        passed = run.get("conclusion") == "success" and self.public_scan_passed(run_id)
+        return {"status": "OK" if passed else "ERROR", "revision": revision,
+                "submitter": PUBLIC_SCANNER, "reason": None}
+
+    def public_scan_passed(self, run_id):
+        payload = self.get(f"actions/runs/{run_id}/jobs", per_page=100) or {}
+        jobs = payload.get("jobs")
+        if not isinstance(jobs, list) or len(jobs) != payload.get("total_count"):
+            raise Closed("public SonarQube workflow job list is incomplete")
+        scans = [job for job in jobs if job.get("name") == "sonar / analyze"]
+        if len(scans) != 1 or scans[0].get("conclusion") != "success":
+            return False
+        steps = scans[0].get("steps") or []
+        return any(step.get("name") == PUBLIC_STEP and step.get("conclusion") == "success" for step in steps)
+
     def reachable(self, revision):
         """True when revision is main's head or one of its ancestors."""
         compare = self.get(f"compare/{revision}...main", per_page=1)
@@ -142,15 +171,27 @@ class GitHub:
             raise Closed("merge queue query returned no entries") from exc
 
 
-def gate_problem(gate, reachable):
+def main_scan_identity(run, repository):
+    expected = {"event": "push", "head_branch": "main", "status": "completed", "path": PUBLIC_WORKFLOW}
+    if any(run.get(key) != value for key, value in expected.items()):
+        raise Closed("main analysis workflow has unexpected provenance")
+    if (run.get("head_repository") or {}).get("full_name") != repository:
+        raise Closed("main analysis workflow has an unexpected repository")
+    revision, run_id = run.get("head_sha"), run.get("id")
+    if not isinstance(revision, str) or not SHA.fullmatch(revision) or type(run_id) is not int or run_id < 1:
+        raise Closed("main analysis workflow has no valid revision or run ID")
+    return revision, run_id
+
+
+def gate_problem(gate, reachable, expected_submitter=MAIN_LOGIN):
     """Return why the gate result does not prove main is green, or None when it does."""
     status = gate.get("status")
     if status != "OK":
         return f"status is {status or 'missing'}"
     if gate.get("reason") is not None:
         return f"broker distrusts the analysis: {gate['reason']}"
-    if gate.get("submitter") != MAIN_LOGIN:
-        return f"analysis was submitted by {gate.get('submitter') or 'an unknown login'}, not {MAIN_LOGIN}"
+    if gate.get("submitter") != expected_submitter:
+        return f"analysis was submitted by {gate.get('submitter') or 'an unknown login'}, not {expected_submitter}"
     revision = gate.get("revision")
     if not isinstance(revision, str) or not SHA.fullmatch(revision):
         return "analysis has no commit revision"
@@ -274,13 +315,16 @@ def merge_group_target(event):
     return head, int(match[1]), None
 
 
-def target(event_name, event):
+def target(event_name, event, public=False):
     """Return (merge-group head sha or None, head PR, PR head sha or None), or fail closed.
 
     For a pull_request event the PR head is the commit this check is reported on,
     taken from the event, so the exemption is judged for that commit only.
     """
-    if (event.get("repository") or {}).get("private") is not True:
+    private = (event.get("repository") or {}).get("private")
+    if public and private is not False:
+        raise Closed("public main-health needs a public repository")
+    if not public and private is not True:
         raise Closed("main-health needs a private repository: the broker serves only private repositories")
     if event_name == "pull_request":
         return pull_request_target(event)
@@ -289,17 +333,17 @@ def target(event_name, event):
     raise Closed(f"main-health does not support the {event_name} event")
 
 
-def evaluate(event_name, event, github, gate, tracking=""):
+def evaluate(event_name, event, github, gate, tracking="", public=False):
     """Return (passed, message lines)."""
     key = "rckt-corp_" + github.repository.partition("/")[2]
     try:
-        head, number, pr_head = target(event_name, event)
+        head, number, pr_head = target(event_name, event, public)
         result = gate()
     except Closed as exc:
         return False, [f"SonarQube main-health failed closed: {exc}.", f"Dashboard: {DASHBOARD}{key}"]
     url = DASHBOARD + str(result.get("project") or key)
     try:
-        problem = gate_problem(result, github.reachable)
+        problem = gate_problem(result, github.reachable, PUBLIC_SCANNER if public else MAIN_LOGIN)
         if problem is None:
             return True, [f"main quality gate is OK at {result['revision']} ({url})."]
         prs = {number: pr_head} if head is None else queue_prs(github.queue(), head, number)
@@ -337,7 +381,9 @@ def main(env=os.environ):
     except (KeyError, OSError, ValueError) as exc:
         print(f"::error title=sonarqube / main-health::Missing workflow context: {type(exc).__name__}")
         return 1
-    passed, lines = evaluate(env.get("GITHUB_EVENT_NAME", ""), event, github, lambda: broker_gate(env), tracking)
+    public = env.get("SONAR_HEALTH_SOURCE") == "public-main-workflow"
+    gate = github.public_gate if public else lambda: broker_gate(env)
+    passed, lines = evaluate(env.get("GITHUB_EVENT_NAME", ""), event, github, gate, tracking, public)
     if not passed:
         kind = "error"
     elif len(lines) == 1:
