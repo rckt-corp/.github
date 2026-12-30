@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import urllib.error
 
 import main_health as mh
@@ -175,6 +175,65 @@ class Gate(unittest.TestCase):
                 self.assertIn(why, str(raised.exception))
         self.assertEqual(mh.target("pull_request", PULL), (None, 7, TIP))
         self.assertEqual(mh.target("merge_group", {"repository": REPO, "merge_group": group}), (HEAD, 9, None))
+
+
+class PublicGate(unittest.TestCase):
+    repo = "rckt-corp/offtime-releases"
+    event = {**PULL, "repository": {"private": False}}
+
+    def setUp(self):
+        self.github = mh.GitHub(self.repo, "test-token", "https://api.github.test", "https://api.github.test/graphql")
+        self.scan = {"event": "push", "head_branch": "main", "status": "completed",
+                     "path": mh.PUBLIC_WORKFLOW, "head_repository": {"full_name": self.repo},
+                     "head_sha": MAIN, "id": 42, "conclusion": "success"}
+        self.job = {"name": "sonar / analyze", "conclusion": "success",
+                    "steps": [{"name": mh.PUBLIC_STEP, "conclusion": "success"}]}
+
+    def test_green_requires_main_scan_job_and_step(self):
+        for jobs, status in (([self.job], "OK"), ([], "ERROR"), ([self.job, self.job], "ERROR"),
+                             ([{**self.job, "conclusion": "skipped"}], "ERROR"),
+                             ([{**self.job, "steps": []}], "ERROR")):
+            with self.subTest(status=status, jobs=jobs), \
+                    patch.object(self.github, "get", side_effect=[
+                        {"workflow_runs": [self.scan]}, {"jobs": jobs, "total_count": len(jobs)},
+                    ]) as requests:
+                gate = self.github.public_gate()
+                self.assertEqual(gate["status"], status)
+                self.assertEqual(gate["revision"], MAIN)
+                self.assertEqual(requests.call_args_list, [
+                    call("actions/workflows/sonar-main.yml/runs",
+                         per_page=1, branch="main", event="push", status="completed"),
+                    call("actions/runs/42/jobs", per_page=100),
+                ])
+
+    def test_failed_run_does_not_use_an_older_green_run(self):
+        with patch.object(self.github, "get", return_value={"workflow_runs": [
+            {**self.scan, "conclusion": "failure"}, self.scan,
+        ]}) as requests:
+            self.assertEqual(self.github.public_gate()["status"], "ERROR")
+        self.assertEqual(requests.call_count, 1)
+
+    def test_truncated_job_list_fails_closed(self):
+        with patch.object(self.github, "get", return_value={"jobs": [self.job], "total_count": 175}):
+            with self.assertRaises(mh.Closed):
+                self.github.public_scan_passed(42)
+
+    def test_missing_or_wrong_workflow_is_untrusted(self):
+        for runs in ([], [{**self.scan, "head_sha": "invalid"}], [{**self.scan, "event": "pull_request"}],
+                     [{**self.scan, "head_repository": {"full_name": "example/fork"}}]):
+            with self.subTest(runs=runs), patch.object(self.github, "get", return_value={"workflow_runs": runs}):
+                with self.assertRaises(mh.Closed):
+                    self.github.public_gate()
+        self.github.repository = "rckt-corp/app"
+        with self.assertRaises(mh.Closed):
+            self.github.public_gate()
+
+    def test_public_evaluator_requires_public_event_and_workflow_provenance(self):
+        github = FakeGitHub()
+        gate = lambda: green(submitter=mh.PUBLIC_SCANNER)
+        self.assertTrue(mh.evaluate("pull_request", self.event, github, gate, public=True)[0])
+        self.assertFalse(mh.evaluate("pull_request", PULL, github, gate, public=True)[0])
+        self.assertFalse(mh.evaluate("pull_request", self.event, github, green, public=True)[0])
 
 
 class Exemption(unittest.TestCase):
