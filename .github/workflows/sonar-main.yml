@@ -7,28 +7,51 @@ on:
 permissions:
   contents: read
 jobs:
-  tests:
+  suites:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      # The checkout of a pull request is a merge commit. Its first parent is the
+      # base branch, so this lists what the pull request changes. An empty or
+      # failed comparison counts as code.
+      - name: Look for changes beyond Markdown
+        id: changes
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+            files="$(git diff --name-only --no-renames HEAD^1 HEAD)" && [ -n "$files" ] &&
+            ! grep -qv '\.md$' <<<"$files"; then
+            code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
       - name: Measure quality tool coverage
+        if: steps.changes.outputs.code == 'true'
         run: |
           python3 -m venv "$RUNNER_TEMP/coverage"
           source "$RUNNER_TEMP/coverage/bin/activate"
           python -m pip install coverage==7.10.7
           coverage run -m unittest discover -s quality -p test_policy.py
+          coverage run -a -m unittest discover -s quality -p test_renovate_preset.py
+          coverage run -a -m unittest discover -s quality -p test_sonar_findings.py
+          coverage run -a -m unittest discover -s sonar -p test_main_health.py
+          coverage run -a -m unittest discover -s sonar -p test_pr_gate.py
+          coverage run -a -m unittest discover -s sonar -p test_ci_workflow.py
           coverage report --fail-under=80
           coverage xml
       - name: Test the Go hook client and measure coverage
+        if: steps.changes.outputs.code == 'true'
         working-directory: tools/quality
         run: |
           go test -coverprofile="$RUNNER_TEMP/go.out" ./...
           sed 's|^github.com/rckt-corp/.github/||' "$RUNNER_TEMP/go.out" > ../../go.out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.event_name == 'push'
+        if: github.event_name != 'merge_group' && steps.changes.outputs.code == 'true'
         with:
           name: local-coverage
           path: |
@@ -37,9 +60,51 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 1
+
+  # Analyses only the files a pull request changes, with the coverage of the tests
+  # above. The merge queue never scans. The job has no name, so its check is
+  # `sonarqube / pr-gate`. Do not make that check required: it does not exist when
+  # no scan runs, and `tests` covers it. Older versions of the shared workflow
+  # let a pull request run code beside the project token, so never pin one.
+  sonarqube:
+    needs: suites
+    if: github.event_name == 'pull_request' && needs.suites.outputs.code == 'true'
+    permissions:
+      contents: read
+      actions: read # download the coverage
+      id-token: write # prove which repository and pull request this is
+    uses: rckt-corp/.github/.github/workflows/sonar-analysis.yml@bc12dc1b7735f7bdc72c2265be3b2cf9dde134bb
+    with:
+      include_readme: true
+      artifact1: local-coverage
+    secrets:
+      project_token: ${{ secrets.SONAR_MAIN_TOKEN }}
+
+  # The only required check. A skipped required check counts as passing, so this
+  # always runs, cancelled runs included. The scan must succeed on a pull request
+  # that changes more than Markdown, and be skipped everywhere else.
+  tests:
+    needs: [suites, sonarqube]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to succeed
+        env:
+          CODE: ${{ needs.suites.outputs.code }}
+          RESULTS: ${{ needs.suites.result }} ${{ needs.sonarqube.result }}
+        run: |
+          echo "suites, sonarqube: $RESULTS (code: $CODE)"
+          case "$GITHUB_EVENT_NAME $CODE" in
+            "pull_request true") test "$RESULTS" = "success success" ;;
+            "pull_request false" | "merge_group true" | "push true") test "$RESULTS" = "success skipped" ;;
+            *) exit 1 ;;
+          esac
+
+  # Scans all of main.
   sonar:
     if: github.event_name == 'push'
-    needs: tests
+    needs: suites
     permissions:
       contents: read
       actions: read

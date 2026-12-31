@@ -1,0 +1,32 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shared rckt-corp Renovate preset. Repositories opt in with github>rckt-corp/.github. This file does not enable Renovate.",
+  "extends": [
+    "config:recommended"
+  ],
+  "branchPrefix": "renovate/",
+  "platformCommit": "enabled",
+  "automerge": false,
+  "timezone": "America/Toronto",
+  "schedule": [
+    "* 9-12 * * 1"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true
+  },
+  "commitBody": "{{#if upgrades}}\n---\nrenovate-updates:\n{{#each upgrades}}\n- dependency-name: {{{toJSON depName}}}\n  dependency-version: {{{toJSON newVersion}}}\n  previous-version: {{{toJSON currentVersion}}}\n  update-type: {{{toJSON updateType}}}\n  manager: {{{toJSON manager}}}\n  datasource: {{{toJSON datasource}}}\n{{#if newDigest}}\n  new-digest: {{{toJSON newDigest}}}\n{{/if}}\n{{#if currentDigest}}\n  previous-digest: {{{toJSON currentDigest}}}\n{{/if}}\n{{/each}}\n...\n{{/if}}",
+  "packageRules": [
+    {
+      "description": "Group minor and patch updates per manager. Major updates stay on their own branches.",
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "{{manager}} minor and patch"
+    }
+  ]
+}

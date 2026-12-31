@@ -1,0 +1,31 @@
+name: Require public SonarQube main health
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
+permissions:
+  actions: read
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  main-health:
+    # GitHub's ruleset sources this workflow from the protected .github main.
+    # The job only reads GitHub metadata and never runs pull-request code.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require a passing main analysis
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SONAR_HEALTH_SOURCE: public-main-workflow
+        run: |
+          set -euo pipefail
+          revision=$(gh api repos/rckt-corp/.github/git/ref/heads/main --jq .object.sha)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          url="https://raw.githubusercontent.com/rckt-corp/.github/$revision/sonar/main_health.py"
+          curl --fail --silent --show-error --max-time 20 "$url" -o "$RUNNER_TEMP/sonar-main-health.py"
+          python3 -I "$RUNNER_TEMP/sonar-main-health.py"

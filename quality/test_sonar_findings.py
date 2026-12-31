@@ -98,7 +98,8 @@ class WorkflowDiagnostics(unittest.TestCase):
             executable.chmod(0o755)
         workflow = WORKFLOW.read_text()
         step = workflow.split("      - name: Publish this commit and wait for its quality gate", 1)[1]
-        self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        script = step.split("        run: |\n", 1)[1].split("\n  pr-gate:", 1)[0]
+        self.script = textwrap.dedent(script)
         self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                         PRIVATE="true", CA="Y2E=", SCANNER=str(self.root / "scanner"),
                         RUNNER_TEMP=str(self.root), GITHUB_WORKSPACE=str(self.root),

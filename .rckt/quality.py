@@ -4,8 +4,8 @@ from pathlib import Path
 import tempfile
 import urllib.request
 
-REV = "62146f3707df6cf9a90b2d5199f3697af33c1414"
-SHA256 = "c9d3c33eedee0c62b34990a7cd9dd2c37f4ec03eaa8d18c5bd23e3cf4ea1b51e"
+REV = "25f3e5ec12c62a7398c9ed4ce174a755c23b6246"
+SHA256 = "850dbdd7c14023e8fdefccfc5d8f6c8606e070d2646ba32f5101610048357a7f"
 url = f"https://raw.githubusercontent.com/rckt-corp/.github/{REV}/quality/check.py"
 cache = Path.home() / ".cache/rckt-quality" / SHA256
 if not cache.exists():

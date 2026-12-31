@@ -10,7 +10,7 @@ import sys
 import tempfile
 import urllib.request
 
-TOOLS = {"lefthook": "2.1.17", "gitleaks": "8.30.1"}
+TOOLS = {"lefthook": "2.3.2", "gitleaks": "8.30.1"}
 VERSION = "1.15.0.19232"
 DIGEST = {
     "macos-arm64": "3cf43359725533fa4691f3af853db96206348253b1db488f03bdc2e7a7da4fa2",
@@ -99,11 +99,23 @@ def install():
                 link.symlink_to(target)
 
 
+def snapshot_read(snapshot, name):
+    if snapshot is None:
+        return Path(name).read_text()
+    return subprocess.check_output(["git", "show", f"{snapshot}:{name}"]).decode()
+
+
+def snapshot_exists(snapshot, name):
+    # Look in the snapshot being checked: a file staged but not yet committed is not in HEAD.
+    if snapshot is None:
+        return Path(name).exists()
+    return subprocess.run(["git", "cat-file", "-e", f"{snapshot}:{name}"],
+                          capture_output=True).returncode == 0
+
+
 def wiring(snapshot=None):
     def read(name):
-        if snapshot is None:
-            return Path(name).read_text()
-        return subprocess.check_output(["git", "show", f"{snapshot}:{name}"]).decode()
+        return snapshot_read(snapshot, name)
 
     docs = read("AGENTS.md")
     key = read(".rckt/project").strip()
@@ -113,9 +125,9 @@ def wiring(snapshot=None):
     for command in ("sonar qg status -p ", "sonar list issues -p "):
         if command + key not in docs:
             sys.exit("Restore SonarQube instructions in AGENTS.md")
-    props = Path("sonar-project.properties")
-    if props.exists():
-        keys = re.findall(r"^sonar\.projectKey\s*=\s*(\S+)", read(str(props)), re.M)
+    props = "sonar-project.properties"
+    if snapshot_exists(snapshot, props):
+        keys = re.findall(r"^sonar\.projectKey\s*=\s*(\S+)", read(props), re.M)
         if keys and keys != [key]:
             sys.exit("SonarQube project key mismatch")
     config = read("lefthook.yml")
@@ -125,19 +137,40 @@ def wiring(snapshot=None):
             sys.exit(f"Missing {name} quality gate")
 
 
-def ranges():
-    lines = [line for line in sys.stdin.read().splitlines() if line.strip()] if not sys.stdin.isatty() else []
+def is_commit(oid):
+    return subprocess.run(["git", "cat-file", "-e", f"{oid}^{{commit}}"], capture_output=True).returncode == 0
+
+
+def is_ancestor(old, tip):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", old, tip], capture_output=True).returncode == 0
+
+
+def pushed_refs(hook):
+    # Only the pre-push hook gets refs on stdin. Reading it elsewhere can block forever.
+    if not hook or sys.stdin.isatty():
+        return []
+    return [line for line in sys.stdin.read().splitlines() if line.strip()]
+
+
+def ranges(hook=True):
+    lines = pushed_refs(hook)
     if not lines:
         yield ["HEAD", "--not", "--remotes"]
     for line in lines:
         _, tip, _, old = line.split()
         if not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in (tip, old)):
             sys.exit("Invalid push refs")
-        if int(tip, 16):
-            yield [f"{old}..{tip}"] if int(old, 16) else [tip, "--not", "--remotes=origin"]
+        if not int(tip, 16):
+            continue
+        if int(old, 16) and is_ancestor(old, tip):
+            yield [f"{old}..{tip}"]
+        else:
+            # A new branch, or one rewritten by a rebase: old..tip would reach every commit the new base
+            # brought in. Check only what neither a remote branch nor the replaced tip already has.
+            yield [tip, "--not", "--remotes=origin", *([old] if int(old, 16) and is_commit(old) else [])]
 
 
-def scan(stage):
+def scan(stage, hook=True):
     sonar = sonar_binary()
     leaks = tool("gitleaks")
     auth = subprocess.run([sonar, "auth", "status"], capture_output=True)
@@ -145,7 +178,7 @@ def scan(stage):
         if b"No saved connection" not in auth.stdout + auth.stderr or os.getenv("RCKT_REQUIRE_SONAR") == "1":
             sys.exit("Sonar authentication failed. Run sonar auth login -s https://sonarqube.rckt.tech")
         print("No Sonar login. Running mandatory offline checks only.", file=sys.stderr)
-    for refs in ([[]] if stage == "pre-commit" else ranges()):
+    for refs in ([[]] if stage == "pre-commit" else ranges(hook)):
         if refs:
             wiring(refs[0].split("..")[-1])
             args = ["log", "--format=", "--diff-merges=first-parent", *refs]
@@ -189,7 +222,7 @@ def main():
         scan(operation)
     elif operation == "check":
         scan("pre-commit")
-        scan("pre-push")
+        scan("pre-push", hook=False)
     elif operation == "verify":
         print("SonarQube instructions, project mapping and hook commands verified.")
     else:

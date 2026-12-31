@@ -1,0 +1,48 @@
+name: SonarQube main health
+on:
+  workflow_call:
+    inputs:
+      tracking_url:
+        description: Issue that tracks main's red gate. Linked from the failure message when set.
+        type: string
+        default: ""
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  id-token: write
+jobs:
+  main-health:
+    # No job-level `if`: a skipped required check counts as passing. Unsupported
+    # events and public repositories fail inside sonar/main_health.py instead.
+    runs-on: ${{ github.event.repository.private && 'muppita-arc-lite' || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    steps:
+      - name: Fail while main's quality gate is not OK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SONAR_CI_CA: ${{ vars.SONAR_CI_CA }}
+          TRACKING_URL: ${{ inputs.tracking_url }}
+        run: |
+          python3 -I - <<'PYTHON'
+          # Reusable workflows have no context for their own revision, but the
+          # OIDC token's job_workflow_sha names it. Run the decision script from
+          # that same revision, which the broker also requires to be trusted.
+          import base64, json, os, re, urllib.request
+          request = urllib.request.Request(
+              os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=rckt-sonar-ci",
+              headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          with urllib.request.urlopen(request, timeout=20) as response:
+              token = json.load(response)["value"]
+          print("::add-mask::" + token)
+          part = token.split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+          workflow, revision = claims["job_workflow_ref"], claims["job_workflow_sha"]
+          if not workflow.startswith("rckt-corp/.github/.github/workflows/sonar-main-health.yml@") \
+                  or not re.fullmatch(r"[0-9a-f]{40}", revision):
+              raise SystemExit("::error::Unexpected workflow identity " + workflow)
+          url = f"https://raw.githubusercontent.com/rckt-corp/.github/{revision}/sonar/main_health.py"
+          with urllib.request.urlopen(url, timeout=20) as response:
+              source = response.read()
+          exec(compile(source, url, "exec"))
+          PYTHON
