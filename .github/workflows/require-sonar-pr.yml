@@ -1,0 +1,55 @@
+---
+name: Require SonarQube PR analysis
+
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  clirelay-coverage:
+    if: >-
+      github.event.repository.private && github.repository == 'rckt-corp/clirelay' && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    runs-on: muppita-arc-lite
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.15'
+      - name: Run CliRelay coverage
+        run: |
+          python3 -m pip install --disable-pip-version-check 'coverage==7.13.1' 'pyyaml==6.0.4'
+          python3 -m coverage run -m unittest discover -s deploy/puddles/clirelay/usage-exporter
+          python3 -m coverage run --append -m unittest discover -s deploy/puddles/clirelay/tools
+          python3 -m coverage xml -o coverage.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: python-coverage
+          path: coverage.xml
+          if-no-files-found: error
+          retention-days: 1
+  sonarqube:
+    # Preserve the required gate for all repositories and merge groups. A failed
+    # coverage job still calls the gate, which fails if its artifact is absent.
+    if: ${{ always() && github.event.repository.private && github.repository != 'rckt-corp/terraform-infrastructure' }}
+    needs: [clirelay-coverage]
+
+    uses: rckt-corp/.github/.github/workflows/sonar-analysis.yml@bc12dc1b7735f7bdc72c2265be3b2cf9dde134bb  # v1
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    with:
+      artifact1: >-
+        ${{ github.repository == 'rckt-corp/clirelay' && github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository && 'python-coverage' || '' }}
+      path1: coverage

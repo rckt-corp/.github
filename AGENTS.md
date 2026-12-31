@@ -26,3 +26,15 @@ and no scan. Pushes to main keep the full scan. Never make `sonarqube / pr-gate`
 required check: `tests` covers it. The org variable `SONAR_PR_GATE=off` is the
 kill switch: the gate then passes without analysis. Changing a pull request's base
 does not rerun CI, so its result still describes the old base until the next push.
+
+## SonarQube workflow approval
+
+`sonar/workflow-trust.json` is the approval list consumed by runner admission
+and the private SonarQube broker. Merge a workflow change through the existing
+checks, then review a change to the approval list with the signed, full commit
+SHA and the SHA-256 of the exact workflow file at that commit. A workflow uses
+the `analysis-main`, `analysis-pr`, or `main-health` profile that matches its
+jobs. Keep existing approvals until all callers have moved. Once the approval
+is on protected main, update callers to the approved commit. Organization
+gate entry points for the private repositories live here alongside the public
+entry points. Changes to the gate scope and enforcement remain in Terraform.
