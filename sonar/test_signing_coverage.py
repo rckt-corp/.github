@@ -12,6 +12,7 @@ from pathlib import Path
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/require-sonar-pr.yml"
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 SETUP_PYTHON = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+SETUP_NODE = "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
 UPLOAD = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 RUBY = "ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b"
 SONAR_PIN = (
@@ -80,6 +81,21 @@ class RequireSonarPrWorkflowTest(unittest.TestCase):
         self.assertIn("coverage==7.13.1", block)
         self.assertIn("if-no-files-found: error", block)
         self.assertNotIn("secrets:", block)
+
+    def test_clirelay_extension_coverage_is_conditional_and_uploaded(self) -> None:
+        block = job_block(self.text, "clirelay-coverage")
+        condition = "if: ${{ hashFiles('mac-billing/test_extension.cjs') != '' }}"
+        setup = block.split(SETUP_NODE, 1)[1].split("- name: Run CliRelay coverage", 1)[0]
+        coverage = block.split("- name: Run billing extension coverage", 1)[1].split(UPLOAD, 1)[0]
+        self.assertIn(condition, setup)
+        self.assertIn("node-version: '24'", setup)
+        self.assertIn(condition, coverage)
+        self.assertIn("--test-coverage-include='mac-billing/extension/*.js'", coverage)
+        self.assertIn("--test-reporter=lcov --test-reporter-destination=lcov.info", coverage)
+        self.assertIn("--test mac-billing/test_extension.cjs", coverage)
+        self.assertIn("test -s lcov.info", coverage)
+        self.assertIn("test -s coverage.xml", block)
+        self.assertIn("path: |\n            coverage.xml\n            lcov.info", block)
 
     def test_apple_maintenance_job_is_pull_request_same_repo_only(self) -> None:
         block = job_block(self.text, "apple-maintenance-coverage")
