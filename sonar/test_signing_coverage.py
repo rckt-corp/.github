@@ -1,0 +1,132 @@
+"""Synthetic tests for `.github/workflows/require-sonar-pr.yml` coverage jobs."""
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/require-sonar-pr.yml"
+CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+SETUP_PYTHON = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+UPLOAD = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+RUBY = "ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b"
+SONAR_PIN = (
+    "rckt-corp/.github/.github/workflows/sonar-analysis.yml@"
+    "bc12dc1b7735f7bdc72c2265be3b2cf9dde134bb"
+)
+
+
+def job_block(text: str, name: str) -> str:
+    marker = f"\n  {name}:\n"
+    start = text.index(marker) + len(marker)
+    depth = 2
+    lines = []
+    for line in text[start:].splitlines():
+        if line and not line.startswith(" " * (depth + 1)) and line.startswith("  ") and line.endswith(":"):
+            break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+class RequireSonarPrWorkflowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = WORKFLOW.read_text(encoding="utf-8")
+
+    def test_clirelay_coverage_job_unchanged_scope(self) -> None:
+        block = job_block(self.text, "clirelay-coverage")
+        condition = re.search(r"if: >-\n(?:      .+\n)+", block).group(0)
+        self.assertIn("rckt-corp/clirelay", condition)
+        self.assertIn("pull_request", condition)
+        self.assertIn("head.repo.full_name == github.repository", condition)
+        self.assertIn("private", condition)
+        self.assertNotIn("merge_group", condition)
+
+    def test_clirelay_coverage_pins_and_upload(self) -> None:
+        block = job_block(self.text, "clirelay-coverage")
+        self.assertIn(CHECKOUT, block)
+        self.assertIn(SETUP_PYTHON, block)
+        self.assertIn(UPLOAD, block)
+        self.assertIn("python-coverage", block)
+        self.assertIn("coverage==7.13.1", block)
+        self.assertIn("if-no-files-found: error", block)
+        self.assertNotIn("secrets:", block)
+
+    def test_apple_maintenance_job_is_pull_request_same_repo_only(self) -> None:
+        block = job_block(self.text, "apple-maintenance-coverage")
+        condition = re.search(r"if: >-\n(?:      .+\n)+", block).group(0)
+        self.assertIn("rckt-corp/apple-signing", condition)
+        self.assertIn("pull_request", condition)
+        self.assertIn("head.repo.full_name == github.repository", condition)
+        self.assertNotIn("merge_group", condition)
+
+    def test_apple_maintenance_sparse_unprivileged_checkout(self) -> None:
+        block = job_block(self.text, "apple-maintenance-coverage")
+        self.assertEqual(block.count("contents: read"), 1)
+        self.assertIn("sparse-checkout:", block)
+        self.assertIn("/scripts/", block)
+        self.assertIn("/tests/", block)
+        self.assertIn("sparse-checkout-cone-mode: false", block)
+        self.assertIn("persist-credentials: false", block)
+        self.assertIn(CHECKOUT, block)
+
+    def test_apple_maintenance_probe_and_coverage_command(self) -> None:
+        block = job_block(self.text, "apple-maintenance-coverage")
+        self.assertIn("scripts/maintenance_paths.py", block)
+        self.assertIn(RUBY, block)
+        self.assertIn("coverage==7.10.7", block)
+        self.assertIn("test_maintenance*.py", block)
+        self.assertIn("--fail-under=80", block)
+        self.assertIn("PYTHONPATH: scripts", block)
+        self.assertIn(UPLOAD, block)
+
+    def test_apple_upload_only_after_successful_coverage(self) -> None:
+        block = job_block(self.text, "apple-maintenance-coverage")
+        upload_idx = block.index(UPLOAD)
+        upload_section = block[upload_idx : upload_idx + 220]
+        self.assertIn("steps.coverage.outcome == 'success'", upload_section)
+        self.assertIn("steps.probe.outputs.ready == 'true'", upload_section)
+
+    def test_apple_records_artifact_when_coverage_fails_closed(self) -> None:
+        """Maintenance PRs must still name the run artifact when coverage fails or is cancelled."""
+        block = job_block(self.text, "apple-maintenance-coverage")
+        record = block.split("Record coverage artifact name", 1)[1]
+        self.assertIn("always()", record)
+        self.assertIn("steps.probe.outputs.ready == 'true'", record)
+        self.assertIn("steps.probe.outcome == 'success'", record)
+        self.assertNotIn("steps.coverage.outcome == 'success'", record)
+        self.assertIn("sonar-coverage-${{ github.run_id }}", record)
+
+    def test_apple_absent_maintenance_skips_artifact_name(self) -> None:
+        block = job_block(self.text, "apple-maintenance-coverage")
+        probe = block.split("Skip when maintenance tree is absent", 1)[1].split(RUBY, 1)[0]
+        self.assertIn('ready=false', probe)
+        record = block.split("Record coverage artifact name", 1)[1]
+        self.assertIn("steps.probe.outputs.ready == 'true'", record)
+
+    def test_sonarqube_needs_both_coverage_jobs_and_always_runs(self) -> None:
+        block = job_block(self.text, "sonarqube")
+        self.assertIn("needs: [clirelay-coverage, apple-maintenance-coverage]", block)
+        self.assertIn("if: ${{ always()", block)
+        self.assertIn("terraform-infrastructure", block)
+        self.assertIn(SONAR_PIN, block)
+        self.assertIn("path1: ${{ github.repository == 'rckt-corp/clirelay' && 'coverage' || '.' }}", block)
+        self.assertIn("python-coverage", block)
+        self.assertIn("needs.apple-maintenance-coverage.outputs.artifact", block)
+
+    def test_coverage_failure_still_runs_sonarqube_for_fail_closed_gate(self) -> None:
+        """The gate must run after a failed coverage job so a missing artifact fails closed."""
+        block = job_block(self.text, "sonarqube")
+        sonar_if = block.split("with:", 1)[0]
+        self.assertNotIn("needs.clirelay-coverage.result", sonar_if)
+        self.assertNotIn("needs.apple-maintenance-coverage.result", sonar_if)
+        self.assertNotIn("optional: true", block)
+
+    def test_merge_group_and_other_repos_keep_optional_empty_artifact(self) -> None:
+        block = job_block(self.text, "sonarqube")
+        artifact = re.search(r"artifact1: >-\n(?:        .+\n)+", block).group(0)
+        self.assertIn("|| '' }}", artifact)
+
+
+if __name__ == "__main__":
+    unittest.main()
