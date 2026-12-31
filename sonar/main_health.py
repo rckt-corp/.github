@@ -254,17 +254,52 @@ def latest_decisions(reviews):
     return latest
 
 
-def approval(number, head, github):
-    """Return None when a maintainer other than the author approves head, else why not.
+def marker(head):
+    """Exact review body a maintainer author records to authorize head."""
+    return f"{LABEL} {head}"
 
-    Each reviewer's latest decisive review counts. The approval must name head
-    in its server-recorded commit_id.
+
+def author_comment(reviews, author, head, github):
+    """True when the maintainer author recorded a COMMENTED marker for head.
+
+    The review body must be exactly `sonar-main-fix <head>` and GitHub's
+    commit_id must be head. CHANGES_REQUESTED, DISMISSED and APPROVED reviews
+    never authorize this path. A later decisive CHANGES_REQUESTED or DISMISSED
+    by the author withdraws an earlier marker.
+    """
+    latest = latest_decisions(reviews).get(author)
+    if latest and latest.get("state") in ("CHANGES_REQUESTED", "DISMISSED"):
+        return False
+    expected = marker(head)
+    for review in reviews:
+        if not isinstance(review, dict) or review.get("state") != "COMMENTED":
+            continue
+        user = review.get("user") or {}
+        if user.get("login") != author or review.get("commit_id") != head:
+            continue
+        body = review.get("body")
+        if not isinstance(body, str) or body.strip() != expected:
+            continue
+        ok, _who = maintainer(user, github)
+        if ok:
+            return True
+    return False
+
+
+def approval(number, head, github):
+    """Return None when head is authorized, else why not.
+
+    An eligible independent maintainer approval still counts. A maintainer
+    author may instead record a COMMENTED review with the exact head marker.
+    Each reviewer's latest decisive review counts. Authorization must name
+    head in GitHub's server-recorded commit_id.
     """
     pull_head, author = github.pull(number)
     if pull_head != head:
         raise Closed(f"#{number} head moved from {head} to {pull_head}")
+    reviews = github.reviews(number)
     refused = []
-    for login, review in latest_decisions(github.reviews(number)).items():
+    for login, review in latest_decisions(reviews).items():
         if review["state"] != "APPROVED" or review.get("commit_id") != head:
             continue
         if login == author:
@@ -274,8 +309,10 @@ def approval(number, head, github):
         if ok:
             return None
         refused.append(who)
+    if author_comment(reviews, author, head, github):
+        return None
     detail = f" (approved by {', '.join(refused)})" if refused else ""
-    return f"#{number} has no maintainer approval of its head {head}{detail}"
+    return f"#{number} has no maintainer authorization of its head {head}{detail}"
 
 
 def exemption(number, head, github):
@@ -355,11 +392,11 @@ def evaluate(event_name, event, github, gate, tracking="", public=False):
     message = f"main quality gate is {shown or 'missing'} since {since} ({url})."
     if tracking:
         message += f" Tracking: {tracking}."
-    message += f" Fix PRs need a maintainer to apply the {LABEL} label and approve the PR's current head."
+    message += f" Fix PRs need a maintainer to apply the {LABEL} label and authorize the PR's current head."
     if not reasons:
         exempt = ", ".join(f"#{pr}" for pr in prs)
         return True, [message, f"Passing because {exempt} validly carry {LABEL} with a maintainer"
-                               f" approval of the head ({problem})."]
+                               f" authorization of the head ({problem})."]
     return False, [message, f"Detail: {problem}.", *reasons]
 
 
