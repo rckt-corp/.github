@@ -50,6 +50,7 @@ jobs:
           coverage run -a -m unittest discover -s sonar -p test_main_health.py
           coverage run -a -m unittest discover -s sonar -p test_pr_gate.py
           coverage run -a -m unittest discover -s sonar -p test_ci_workflow.py
+          coverage run -a -m unittest discover -s sonar -p test_signing_coverage.py
           coverage run -a -m unittest discover -s sonar -p test_verify_workflow_trust.py
           coverage report --fail-under=80
           coverage xml
