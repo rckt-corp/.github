@@ -31,9 +31,16 @@ def labelled(login, kind="User", event="labeled", ident=1, name=mh.LABEL):
             "actor": {"login": login, "type": kind}, "label": {"name": name}}
 
 
-def reviewed(login, state="APPROVED", commit=TIP, ident=1, kind="User"):
-    return {"id": ident, "state": state, "commit_id": commit, "submitted_at": f"2026-12-26T11:00:{ident:02d}Z",
-            "user": {"login": login, "type": kind}}
+def reviewed(login, state="APPROVED", commit=TIP, ident=1, kind="User", body=None):
+    review = {"id": ident, "state": state, "commit_id": commit, "submitted_at": f"2026-12-26T11:00:{ident:02d}Z",
+              "user": {"login": login, "type": kind}}
+    if body is not None:
+        review["body"] = body
+    return review
+
+
+def marker(head=TIP):
+    return f"{mh.LABEL} {head}"
 
 
 class FakeGitHub:
@@ -104,7 +111,7 @@ class Gate(unittest.TestCase):
         self.assertEqual(lines[0], (
             f"main quality gate is ERROR since {MAIN} (https://sonarqube.rckt.tech/dashboard?id=rckt-corp_app)."
             " Tracking: https://linear.app/rckt/issue/RCK-1."
-            " Fix PRs need a maintainer to apply the sonar-main-fix label and approve the PR's current head."))
+            " Fix PRs need a maintainer to apply the sonar-main-fix label and authorize the PR's current head."))
         _, lines = run(green(status="NONE", revision=""))
         self.assertNotIn("Tracking", lines[0])
         self.assertIn("since no analysed revision", lines[0])
@@ -246,7 +253,7 @@ class Exemption(unittest.TestCase):
     def test_label_and_head_approval_passes(self):
         passed, lines = self.check([labelled("boss")], {"boss": "maintain"})
         self.assertTrue(passed)
-        self.assertIn("maintainer approval of the head", lines[1])
+        self.assertIn("maintainer authorization of the head", lines[1])
         # The approver need not be the labeller; Remy may approve.
         self.assertTrue(self.check([labelled("boss")], {"boss": "admin", "lead": "admin"},
                                    reviews=[reviewed("lead")])[0])
@@ -272,14 +279,14 @@ class Exemption(unittest.TestCase):
     def test_label_without_approval_fails(self):
         passed, lines = self.check([labelled("boss")], {"boss": "admin"}, reviews=[])
         self.assertFalse(passed)
-        self.assertIn(f"#7 has no maintainer approval of its head {TIP}", lines[-1])
+        self.assertIn(f"#7 has no maintainer authorization of its head {TIP}", lines[-1])
         commented = [reviewed("boss", state="COMMENTED")]
         self.assertFalse(self.check([labelled("boss")], {"boss": "admin"}, reviews=commented)[0])
 
     def test_approval_of_older_commit_fails(self):
         passed, lines = self.check([labelled("boss")], {"boss": "admin"}, reviews=[reviewed("boss", commit=OLD)])
         self.assertFalse(passed)
-        self.assertIn("no maintainer approval of its head", lines[-1])
+        self.assertIn("no maintainer authorization of its head", lines[-1])
 
     def test_approval_by_author_fails(self):
         passed, lines = self.check([labelled("boss")], {"boss": "admin", "author": "admin"},
@@ -315,7 +322,7 @@ class Exemption(unittest.TestCase):
                 {"state": "APPROVED", "commit_id": TIP}]
         passed, lines = self.check([labelled("boss")], {"boss": "admin"}, reviews=junk)
         self.assertFalse(passed)
-        self.assertTrue(lines[-1].endswith(f"#7 has no maintainer approval of its head {TIP}"))
+        self.assertTrue(lines[-1].endswith(f"#7 has no maintainer authorization of its head {TIP}"))
         self.assertTrue(self.check([labelled("boss")], {"boss": "admin"}, reviews=[*junk, reviewed("boss")])[0])
         # Same timestamp: the higher id is the later decision.
         tied = [{**reviewed("boss", ident=2), "submitted_at": "t"},
@@ -331,7 +338,7 @@ class Exemption(unittest.TestCase):
         many = [reviewed("author", ident=1), reviewed("dev", ident=2), reviewed("ops", commit=OLD, ident=3)]
         passed, lines = self.check([labelled("boss")], {"boss": "admin", "dev": "write"}, reviews=many)
         self.assertFalse(passed)
-        self.assertEqual(lines[-1], f"#7 has no maintainer approval of its head {TIP}"
+        self.assertEqual(lines[-1], f"#7 has no maintainer authorization of its head {TIP}"
                                     " (approved by author (the author), dev (role write))")
         # One maintainer approval suffices after refused ones.
         self.assertTrue(self.check([labelled("boss")], {"boss": "admin", "dev": "write"},
@@ -368,6 +375,65 @@ class Exemption(unittest.TestCase):
         self.assertFalse(self.check([], {"boss": "admin"})[0])
         self.assertFalse(self.check([{"id": 1, "event": "labeled", "label": {"name": mh.LABEL}}])[0])
 
+    def author_comment(self, **changes):
+        review = reviewed("author", state="COMMENTED", body=marker())
+        review.update(changes)
+        return review
+
+    def test_maintainer_author_comment_marker_passes(self):
+        passed, lines = self.check([labelled("author")], {"author": "maintain"},
+                                   reviews=[self.author_comment()])
+        self.assertTrue(passed)
+        self.assertIn("maintainer authorization of the head", lines[1])
+        self.assertTrue(self.check([labelled("boss")], {"boss": "admin", "author": "admin"},
+                                   reviews=[self.author_comment()])[0])
+        # Surrounding whitespace on the exact marker is ignored.
+        self.assertTrue(self.check([labelled("author")], {"author": "admin"},
+                                   reviews=[self.author_comment(body=f"  {marker()}\n")])[0])
+        # A later unrelated comment does not withdraw the marker.
+        later = [self.author_comment(ident=1),
+                 reviewed("author", state="COMMENTED", ident=2, body="still looking")]
+        self.assertTrue(self.check([labelled("author")], {"author": "admin"}, reviews=later)[0])
+        # Remy may authorize its own pull request the same way.
+        self.assertTrue(self.check([labelled(mh.REMY, "Bot")], {}, pull=(TIP, mh.REMY),
+                                   reviews=[reviewed(mh.REMY, state="COMMENTED", kind="Bot",
+                                                     body=marker())])[0])
+
+    def test_author_comment_does_not_replace_label_or_independent_approval(self):
+        # Independent maintainer approval still authorizes without a marker.
+        self.assertTrue(self.check([labelled("boss")], {"boss": "admin"})[0])
+        # The comment path still needs a maintainer-applied label.
+        self.assertFalse(self.check([labelled("author")], {"author": "write"},
+                                    reviews=[self.author_comment()])[0])
+
+    def test_author_comment_marker_rejections(self):
+        roles = {"author": "admin", "boss": "admin", "dev": "write"}
+        rejected = (
+            [reviewed("author", state="COMMENTED")],
+            [self.author_comment(body=f"{mh.LABEL} {OLD}")],
+            [self.author_comment(body=f"{mh.LABEL} {TIP[:12]}")],
+            [self.author_comment(body=f"{mh.LABEL} {TIP} please")],
+            [self.author_comment(body=f" {mh.LABEL}  {TIP}")],
+            [self.author_comment(commit_id=OLD)],
+            [self.author_comment(commit_id=OLD, body=marker())],
+            [reviewed("boss", state="COMMENTED", body=marker())],
+            [reviewed("dev", state="COMMENTED", body=marker())],
+            [reviewed("author", state="APPROVED", body=marker())],
+            [reviewed("author", state="CHANGES_REQUESTED", body=marker())],
+            [reviewed("author", state="DISMISSED", body=marker())],
+            [reviewed(mh.REMY, state="COMMENTED", kind="User", body=marker())],
+        )
+        for reviews in rejected:
+            with self.subTest(reviews=reviews):
+                self.assertFalse(self.check([labelled("boss")], roles, reviews=reviews)[0])
+        # A non-maintainer author cannot authorize with the marker.
+        self.assertFalse(self.check([labelled("boss")], {"boss": "admin", "author": "write"},
+                                    reviews=[self.author_comment()])[0])
+        # A later decisive CHANGES_REQUESTED or DISMISSED by the author withdraws it.
+        for state in ("CHANGES_REQUESTED", "DISMISSED"):
+            reviews = [self.author_comment(ident=1), reviewed("author", state=state, ident=2)]
+            self.assertFalse(self.check([labelled("author")], {"author": "admin"}, reviews=reviews)[0], state)
+
 
 class MergeGroup(unittest.TestCase):
     def event(self, pr=9):
@@ -399,6 +465,29 @@ class MergeGroup(unittest.TestCase):
         self.assertTrue(passed)
         self.assertIn("#8, #9", lines[1])
 
+    def test_author_comment_marker_in_group_passes(self):
+        github = FakeGitHub(labels={n: [mh.LABEL] for n in (8, 9)},
+                            events={n: [labelled("author")] for n in (8, 9)},
+                            roles={"author": "maintain"}, queue=self.queue(),
+                            pulls={n: (sha, "author") for n, sha in self.heads.items()},
+                            reviews={n: [reviewed("author", state="COMMENTED", commit=sha, body=marker(sha))]
+                                     for n, sha in self.heads.items()})
+        passed, lines = mh.evaluate("merge_group", self.event(), github, lambda: green(status="ERROR"))
+        self.assertTrue(passed)
+        self.assertIn("#8, #9", lines[1])
+
+    def test_stale_author_comment_in_group_fails(self):
+        github = FakeGitHub(labels={n: [mh.LABEL] for n in (8, 9)},
+                            events={n: [labelled("author")] for n in (8, 9)},
+                            roles={"author": "maintain"}, queue=self.queue(),
+                            pulls={n: (sha, "author") for n, sha in self.heads.items()},
+                            reviews={8: [reviewed("author", state="COMMENTED", commit=OLD, body=marker(OLD))],
+                                     9: [reviewed("author", state="COMMENTED", commit=self.heads[9],
+                                                  body=marker(self.heads[9]))]})
+        passed, lines = mh.evaluate("merge_group", self.event(), github, lambda: green(status="ERROR"))
+        self.assertFalse(passed)
+        self.assertIn("#8 has no maintainer authorization of its head " + self.heads[8], lines[-1])
+
     def test_mixed_fails(self):
         passed, lines = self.run_group([9])
         self.assertFalse(passed)
@@ -407,7 +496,7 @@ class MergeGroup(unittest.TestCase):
     def test_stale_approval_in_group_fails(self):
         passed, lines = self.run_group([8, 9], approved={8: OLD, 9: self.heads[9]})
         self.assertFalse(passed)
-        self.assertIn("#8 has no maintainer approval of its head " + self.heads[8], lines[-1])
+        self.assertIn("#8 has no maintainer authorization of its head " + self.heads[8], lines[-1])
 
     def test_head_moved_since_queued_fails(self):
         passed, lines = self.run_group([8, 9], pulls={8: (TIP, "author"), 9: (self.heads[9], "author")})
