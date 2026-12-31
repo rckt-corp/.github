@@ -16,9 +16,8 @@ repository opts in by extending it:
 }
 ```
 
-The first pilot is codae, then rckt-deps-review. This repository does not
-enable Renovate. App installation, tokens, and update pull requests stay
-with the later activation work.
+This repository does not enable Renovate. App installation, tokens, and
+update pull requests stay with the later activation work.
 
 The preset extends `config:recommended`, uses `renovate/` branches and
 platform commits, writes the Remy `renovate-updates` trailer, schedules
