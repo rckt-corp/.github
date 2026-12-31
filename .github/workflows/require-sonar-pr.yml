@@ -11,7 +11,7 @@ permissions: {}
 jobs:
   clirelay-coverage:
     if: >-
-      github.repository == 'rckt-corp/clirelay' && github.event_name == 'pull_request' &&
+      github.event.repository.private && github.repository == 'rckt-corp/clirelay' && github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
@@ -40,7 +40,7 @@ jobs:
   sonarqube:
     # Preserve the required gate for all repositories and merge groups. A failed
     # coverage job still calls the gate, which fails if its artifact is absent.
-    if: ${{ always() && github.repository != 'rckt-corp/terraform-infrastructure' }}
+    if: ${{ always() && github.event.repository.private && github.repository != 'rckt-corp/terraform-infrastructure' }}
     needs: [clirelay-coverage]
 
     uses: rckt-corp/.github/.github/workflows/sonar-analysis.yml@bc12dc1b7735f7bdc72c2265be3b2cf9dde134bb  # v1

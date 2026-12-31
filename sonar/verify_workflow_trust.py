@@ -23,48 +23,68 @@ def unique_keys(items):
     return ordered
 
 
-def main():
-    path = Path(__file__).with_name("workflow-trust.json")
-    raw = path.read_bytes()
+def valid_entry(sha, digest):
+    return (
+        bool(re.fullmatch(r"[0-9a-f]{40}", sha))
+        and isinstance(digest, str)
+        and bool(re.fullmatch(r"[0-9a-f]{64}", digest))
+    )
+
+
+def parse(raw):
     if len(raw) > MAX_BYTES:
         raise ValueError("SonarQube workflow approvals exceed the consumer limit")
     profiles = json.loads(raw, object_pairs_hook=unique_keys)
     if not isinstance(profiles, dict) or profiles.keys() != PROFILES.keys():
         raise ValueError("Unexpected SonarQube workflow approval profiles")
-    verified = set()
     for profile, approvals in profiles.items():
         if not isinstance(approvals, dict) or not approvals:
             raise ValueError(f"No approvals for {profile}")
-        workflow, expected_jobs = PROFILES[profile]
-        for sha, digest in approvals.items():
-            if not re.fullmatch(r"[0-9a-f]{40}", sha) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-                raise ValueError(f"Invalid SHA or workflow digest for {profile}")
-            legacy = profile == "analysis-main" and sha == LEGACY_MAIN
-            if not legacy:
-                subprocess.run(["git", "merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"], check=True)
-            if sha not in verified:
-                verified_value = subprocess.check_output([
-                    "gh", "api", f"repos/rckt-corp/.github/commits/{sha}",
-                    "--jq", ".commit.verification.verified",
-                ], text=True).strip()
-                if verified_value != "true":
-                    raise ValueError(f"SonarQube workflow commit {sha} is unsigned")
-                verified.add(sha)
-            if legacy:
-                source = subprocess.check_output([
-                    "gh", "api", "-H", "Accept: application/vnd.github.raw+json",
-                    f"repos/rckt-corp/.github/contents/{workflow}?ref={sha}",
-                ])
-            else:
-                source = subprocess.check_output(["git", "show", f"{sha}:{workflow}"])
-            if hashlib.sha256(source).hexdigest() != digest:
-                raise ValueError(f"Workflow digest does not match {sha}:{workflow}")
-            jobs = set(re.findall(rb"(?m)^  ([a-z][a-z0-9-]*):\s*$", source.split(b"\njobs:\n", 1)[-1]))
-            if jobs != {job.encode() for job in expected_jobs}:
-                raise ValueError(f"{sha}:{workflow} has the wrong jobs for {profile}")
+        if not all(valid_entry(sha, digest) for sha, digest in approvals.items()):
+            raise ValueError(f"Invalid SHA or workflow digest for {profile}")
     if profiles["analysis-main"].keys() & profiles["analysis-pr"].keys():
         raise ValueError("An analysis revision may use only one profile")
-    print(f"Verified {len(verified)} signed SonarQube workflow revisions on main.")
+    return profiles
+
+
+def verify_signature(sha):
+    verified = subprocess.check_output([
+        "gh", "api", f"repos/rckt-corp/.github/commits/{sha}",
+        "--jq", ".commit.verification.verified",
+    ], text=True).strip()
+    if verified != "true":
+        raise ValueError(f"SonarQube workflow commit {sha} is unsigned")
+
+
+def workflow_bytes(profile, sha, workflow):
+    if profile == "analysis-main" and sha == LEGACY_MAIN:
+        return subprocess.check_output([
+            "gh", "api", "-H", "Accept: application/vnd.github.raw+json",
+            f"repos/rckt-corp/.github/contents/{workflow}?ref={sha}",
+        ])
+    subprocess.run(["git", "merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"], check=True)
+    return subprocess.check_output(["git", "show", f"{sha}:{workflow}"])
+
+
+def verify_file(profile, sha, digest):
+    workflow, expected_jobs = PROFILES[profile]
+    source = workflow_bytes(profile, sha, workflow)
+    if hashlib.sha256(source).hexdigest() != digest:
+        raise ValueError(f"Workflow digest does not match {sha}:{workflow}")
+    jobs = set(re.findall(rb"(?m)^[ ]{2}([a-z][a-z0-9-]*):[ \t]*$", source.split(b"\njobs:\n", 1)[-1]))
+    if jobs != {job.encode() for job in expected_jobs}:
+        raise ValueError(f"{sha}:{workflow} has the wrong jobs for {profile}")
+
+
+def main():
+    profiles = parse(Path(__file__).with_name("workflow-trust.json").read_bytes())
+    revisions = {sha for approvals in profiles.values() for sha in approvals}
+    for sha in sorted(revisions):
+        verify_signature(sha)
+    for profile, approvals in profiles.items():
+        for sha, digest in approvals.items():
+            verify_file(profile, sha, digest)
+    print(f"Verified {len(revisions)} signed SonarQube workflow revisions.")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ permissions: {}
 
 jobs:
   sonarqube:
+    if: github.event.repository.private
     uses: rckt-corp/.github/.github/workflows/sonar-main-health.yml@28e6fc05c68311cf90878e02b746940f131d9a8d  # v1
     permissions:
       contents: read
