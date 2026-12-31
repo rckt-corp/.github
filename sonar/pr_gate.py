@@ -238,29 +238,30 @@ def changed_files(workspace, start, head, git=run_git):
     return names if all(EXACT.fullmatch(name) for name in names) else None
 
 
+def tree_entries(workspace, revision, git):
+    """Read tracked paths and modes without following links."""
+    result = git(["ls-tree", "-r", "-z", revision], workspace)
+    if result.returncode:
+        return None
+    try:
+        return {raw.decode(UTF8): metadata.split()[0]
+                for entry in result.stdout.split(b"\0") if entry
+                for metadata, raw in [entry.split(b"\t", 1)]}
+    except (ValueError, IndexError):
+        return None
+
+
 def helm_context(workspace, start, head, names, git=run_git):
     """Include tracked chart context for changed paths, or fall back to a full scan."""
-    changed = pull_request_diff(workspace, start, head, git)
     try:
-        paths = [p.decode(UTF8) for p in changed.split(b"\0") if p]
+        paths = [p.decode(UTF8) for p in pull_request_diff(workspace, start, head, git).split(b"\0") if p]
     except UnicodeDecodeError:
         return None
     if not all(EXACT.fullmatch(p) for p in paths):
         return None
-    trees = []
-    for revision in (start, head):
-        result = git(["ls-tree", "-r", "-z", revision], workspace)
-        if result.returncode:
-            return None
-        entries = {}
-        try:
-            for entry in result.stdout.split(b"\0"):
-                if entry:
-                    metadata, raw = entry.split(b"\t", 1)
-                    entries[raw.decode(UTF8)] = metadata.split()[0]
-        except (UnicodeDecodeError, ValueError, IndexError):
-            return None
-        trees.append(entries)
+    trees = [tree_entries(workspace, revision, git) for revision in (start, head)]
+    if any(tree is None for tree in trees):
+        return None
     charts = {p.rpartition("/")[0] for tree in trees for p in tree
               if p == "Chart.yaml" or p.endswith("/Chart.yaml")}
     impacted = {root for root in charts for path in paths if not root or path.startswith(root + "/")}
@@ -299,6 +300,19 @@ def below(names, roots):
     return [name for name in names if any(root in (".", name) or name.startswith(root + "/") for root in found)]
 
 
+def source_context(settings, names, source_names):
+    """Exclude unchanged test files from expanded source context."""
+    if source_names == names or not (TESTS in settings or TEST_INCLUSIONS in settings):
+        return source_names
+    extra_tests = below(sorted(set(source_names) - set(names)), settings.get(TESTS, "."))
+    if extra_tests is not None and TEST_INCLUSIONS in settings:
+        extra_tests = matching(extra_tests, settings[TEST_INCLUSIONS])
+    if extra_tests is None:
+        return None
+    extra_tests = set(extra_tests)
+    return [name for name in source_names if name not in extra_tests]
+
+
 def narrow(settings, names, source_names=None):
     """Return settings that index only the named files, or None to scan the whole tree.
 
@@ -310,18 +324,9 @@ def narrow(settings, names, source_names=None):
     that are tests by main's settings may be listed as test inclusions.
     """
     narrowed = dict(settings)
-    source_names = names if source_names is None else source_names
-    if source_names != names and (TESTS in settings or TEST_INCLUSIONS in settings):
-        # Unchanged chart tests must not become sources when test inclusions
-        # remain restricted to the files actually changed by the PR.
-        extra = sorted(set(source_names) - set(names))
-        extra_tests = below(extra, settings.get(TESTS, "."))
-        if extra_tests is not None and TEST_INCLUSIONS in settings:
-            extra_tests = matching(extra_tests, settings[TEST_INCLUSIONS])
-        if extra_tests is None:
-            return None
-        extra_tests = set(extra_tests)
-        source_names = [name for name in source_names if name not in extra_tests]
+    source_names = source_context(settings, names, names if source_names is None else source_names)
+    if source_names is None:
+        return None
     if INCLUSIONS in settings:
         sources = matching(source_names, settings[INCLUSIONS])
     else:
