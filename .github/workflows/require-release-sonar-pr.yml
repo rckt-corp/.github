@@ -1,0 +1,21 @@
+name: Require release repository SonarQube PR analysis
+
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  sonarqube:
+    if: github.repository == 'rckt-corp/offtime-releases'
+    uses: rckt-corp/.github/.github/workflows/sonar-analysis.yml@bc12dc1b7735f7bdc72c2265be3b2cf9dde134bb # v1
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    with:
+      include_readme: true
+    secrets:
+      project_token: ${{ secrets.SONAR_MAIN_TOKEN }}
