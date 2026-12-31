@@ -253,6 +253,61 @@ class ChangedFiles(unittest.TestCase):
         self.assertIsNone(pg.changed_files("/unused", "a" * 40, "b" * 40, latin1))
 
 
+class HelmContext(unittest.TestCase):
+    def test_changed_grafana_template_indexes_unchanged_chart_context(self):
+        root = "deploy/helm/grafana"
+        files = {f"{root}/Chart.yaml": "name: grafana\n", f"{root}/values.yaml": "enabled: true\n",
+                 f"{root}/templates/dashboard.yaml": "old\n", f"{root}/templates/config.yaml": "context\n",
+                 f"{root}/chart_test.py": "test context\n",
+                 "other/Chart.yaml": "name: other\n"}
+        repo = Repository(files, {f"{root}/templates/dashboard.yaml": "new\n"})
+        self.addCleanup(repo.close)
+        names = pg.changed_files(repo.path, repo.base, repo.head)
+        self.assertEqual(names, [f"{root}/templates/dashboard.yaml"])
+        context = pg.helm_context(repo.path, repo.base, repo.head, names)
+        self.assertEqual(context, sorted(p for p in files if p.startswith(root + "/")))
+        settings = {"sonar.sources": ".", "sonar.exclusions": "**/values.yaml",
+                    "sonar.tests": ".", "sonar.test.inclusions": "**/*_test.py"}
+        narrowed = pg.narrow(settings, names, context)
+        self.assertIn(f"{root}/Chart.yaml", narrowed[pg.INCLUSIONS])
+        self.assertNotIn(f"{root}/chart_test.py", narrowed[pg.INCLUSIONS])
+        self.assertEqual(narrowed["sonar.exclusions"], settings["sonar.exclusions"])
+        self.assertEqual(narrowed[pg.TEST_INCLUSIONS], pg.NOTHING)
+
+    def test_nested_chart_and_deleted_context_use_outer_chart(self):
+        files = {"outer/Chart.yaml": "name: outer\n", "outer/values.yaml": "v\n",
+                 "outer/charts/child/Chart.yaml": "name: child\n", "outer/charts/child/values.yaml": "v\n"}
+        repo = Repository(files, {"outer/charts/child/values.yaml": "new\n"})
+        self.addCleanup(repo.close)
+        git(repo.path, "rm", "-q", "outer/charts/child/Chart.yaml")
+        git(repo.path, "commit", "-q", "-m", "delete child chart")
+        head = git(repo.path, "rev-parse", "HEAD")
+        names = pg.changed_files(repo.path, repo.base, head)
+        context = pg.helm_context(repo.path, repo.base, head, names)
+        self.assertIn("outer/Chart.yaml", context)
+        self.assertIn("outer/values.yaml", context)
+        self.assertNotIn("outer/charts/child/Chart.yaml", context)
+
+    def test_symlink_in_chart_falls_back_to_full_scan(self):
+        repo = Repository({"chart/Chart.yaml": "name: chart\n", "chart/values.yaml": "old\n"},
+                          {"chart/values.yaml": "new\n"})
+        self.addCleanup(repo.close)
+        os.symlink("/outside", Path(repo.path) / "chart/link")
+        git(repo.path, "add", "chart/link")
+        git(repo.path, "commit", "-q", "-m", "link")
+        head = git(repo.path, "rev-parse", "HEAD")
+        names = pg.changed_files(repo.path, repo.base, head)
+        self.assertIsNone(pg.helm_context(repo.path, repo.base, head, names))
+
+    def test_expansion_respects_base_inclusions_and_size_limit(self):
+        settings = {pg.INCLUSIONS: "chart/templates/**", pg.TEST_INCLUSIONS: "**/*_test.py"}
+        narrowed = pg.narrow(settings, ["chart/templates/a.yaml"],
+                             ["chart/Chart.yaml", "chart/templates/a.yaml", "chart/templates/b.yaml"])
+        self.assertEqual(narrowed[pg.INCLUSIONS], "chart/templates/a.yaml,chart/templates/b.yaml")
+        self.assertEqual(narrowed[pg.TEST_INCLUSIONS], pg.NOTHING)
+        self.assertIsNone(pg.narrow({}, ["chart/a"], ["chart/" + "a" * 100 + str(i) for i in range(2000)]))
+
+
 class Narrow(unittest.TestCase):
     def test_sources_only(self):
         self.assertEqual(pg.narrow({"sonar.sources": "."}, ["a.py", "b/c.py"]),

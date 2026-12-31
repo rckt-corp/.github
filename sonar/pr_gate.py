@@ -238,6 +238,41 @@ def changed_files(workspace, start, head, git=run_git):
     return names if all(EXACT.fullmatch(name) for name in names) else None
 
 
+def helm_context(workspace, start, head, names, git=run_git):
+    """Include tracked chart context for changed paths, or fall back to a full scan."""
+    changed = pull_request_diff(workspace, start, head, git)
+    try:
+        paths = [p.decode(UTF8) for p in changed.split(b"\0") if p]
+    except UnicodeDecodeError:
+        return None
+    if not all(EXACT.fullmatch(p) for p in paths):
+        return None
+    trees = []
+    for revision in (start, head):
+        result = git(["ls-tree", "-r", "-z", revision], workspace)
+        if result.returncode:
+            return None
+        entries = {}
+        try:
+            for entry in result.stdout.split(b"\0"):
+                if entry:
+                    metadata, raw = entry.split(b"\t", 1)
+                    entries[raw.decode(UTF8)] = metadata.split()[0]
+        except (UnicodeDecodeError, ValueError, IndexError):
+            return None
+        trees.append(entries)
+    charts = {p.rpartition("/")[0] for tree in trees for p in tree
+              if p == "Chart.yaml" or p.endswith("/Chart.yaml")}
+    impacted = {root for root in charts for path in paths if not root or path.startswith(root + "/")}
+    sources = set(names)
+    for path, mode in trees[1].items():
+        if any(not root or path.startswith(root + "/") for root in impacted):
+            if mode not in (b"100644", b"100755") or not EXACT.fullmatch(path):
+                return None
+            sources.add(path)
+    return sorted(sources)
+
+
 def pattern_regex(pattern):
     """Translate a scanner path pattern: ** crosses directories, * and ? stay inside one."""
     out = []
@@ -264,7 +299,7 @@ def below(names, roots):
     return [name for name in names if any(root in (".", name) or name.startswith(root + "/") for root in found)]
 
 
-def narrow(settings, names):
+def narrow(settings, names, source_names=None):
     """Return settings that index only the named files, or None to scan the whole tree.
 
     Main's own inclusions still apply: a file must be named and match
@@ -275,10 +310,22 @@ def narrow(settings, names):
     that are tests by main's settings may be listed as test inclusions.
     """
     narrowed = dict(settings)
+    source_names = names if source_names is None else source_names
+    if source_names != names and (TESTS in settings or TEST_INCLUSIONS in settings):
+        # Unchanged chart tests must not become sources when test inclusions
+        # remain restricted to the files actually changed by the PR.
+        extra = sorted(set(source_names) - set(names))
+        extra_tests = below(extra, settings.get(TESTS, "."))
+        if extra_tests is not None and TEST_INCLUSIONS in settings:
+            extra_tests = matching(extra_tests, settings[TEST_INCLUSIONS])
+        if extra_tests is None:
+            return None
+        extra_tests = set(extra_tests)
+        source_names = [name for name in source_names if name not in extra_tests]
     if INCLUSIONS in settings:
-        sources = matching(names, settings[INCLUSIONS])
+        sources = matching(source_names, settings[INCLUSIONS])
     else:
-        sources = names + [GO_MODULES] * any(name.endswith(".go") for name in names)
+        sources = source_names + [GO_MODULES] * any(name.endswith(".go") for name in source_names)
     if sources is None:
         return None
     narrowed[INCLUSIONS] = ",".join(sources) or NOTHING
@@ -729,10 +776,11 @@ def prepare(env, event, claims, git=run_git):
     if not scope(workspace, start, pr.head, env.get("INCLUDE_README") == "true", git):
         return skip(env, pr, "Documentation only or unchanged tree. Skipping SonarQube.")
     names = changed_files(workspace, start, pr.head, git)
-    if names == []:
+    context = None if names is None else helm_context(workspace, start, pr.head, names, git)
+    if names == [] and context == []:
         return skip(env, pr, "The pull request only deletes files, so it has no code to analyse. Skipping SonarQube.")
     settings, dropped = scanner_settings(main_properties(workspace, git))
-    narrowed = None if names is None else narrow(settings, names)
+    narrowed = None if context is None else narrow(settings, names, context)
     if narrowed is None:
         print("The changed files can't be passed to the scanner as exact paths. Scanning the whole tree.")
     else:
