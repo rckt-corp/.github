@@ -9,7 +9,7 @@ permissions: {}
 
 jobs:
   sonarqube:
-    if: github.repository == 'rckt-corp/offtime-releases'
+    if: github.repository_id == '1328911711'
     uses: rckt-corp/.github/.github/workflows/sonar-analysis.yml@bc12dc1b7735f7bdc72c2265be3b2cf9dde134bb # v1
     permissions:
       contents: read
