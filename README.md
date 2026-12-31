@@ -4,6 +4,28 @@ Org profile for [rckt corp.](https://github.com/rckt-corp).
 
 [`profile/README.md`](profile/README.md) is shown on the organization page.
 
+## Shared Renovate preset
+
+[`default.json`](default.json) is the shareable preset for rckt-corp. A
+repository opts in by extending it:
+
+```json
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>rckt-corp/.github"]
+}
+```
+
+The first pilot is codae, then rckt-deps-review. This repository does not
+enable Renovate. App installation, tokens, and update pull requests stay
+with the later activation work.
+
+The preset extends `config:recommended`, uses `renovate/` branches and
+platform commits, writes the Remy `renovate-updates` trailer, schedules
+version updates for Monday 09:00–13:00 America/Toronto, groups minor and
+patch updates per manager, leaves majors on their own branches, and turns
+on GitHub vulnerability alerts plus OSV.
+
 ## SonarQube PR gate (`sonarqube / pr-gate`)
 
 [`sonar-analysis.yml`](.github/workflows/sonar-analysis.yml) has two jobs.
