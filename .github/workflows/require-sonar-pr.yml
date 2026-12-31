@@ -37,11 +37,85 @@ jobs:
           path: coverage.xml
           if-no-files-found: error
           retention-days: 1
+  apple-maintenance-coverage:
+    if: >-
+      github.event.repository.private && github.repository == 'rckt-corp/apple-signing' && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    runs-on: muppita-arc-lite
+    timeout-minutes: 15
+    outputs:
+      artifact: ${{ steps.name.outputs.artifact }}
+    steps:
+      - name: Check out maintenance tests only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          sparse-checkout: |
+            /scripts/
+            /tests/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Skip when maintenance tree is absent
+        id: probe
+        run: |
+          set -euo pipefail
+          marker=scripts/maintenance_paths.py
+          shopt -s nullglob
+          scripts=(scripts/*.py)
+          tests=(tests/test_maintenance*.py)
+          marker_ok=false
+          if [[ -f "$marker" && ! -L "$marker" ]]; then
+            marker_ok=true
+          fi
+          if [[ "$marker_ok" == true ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [[ ${#scripts[@]} -eq 0 && ${#tests[@]} -eq 0 ]]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "No maintenance scripts at this revision; skipping synthetic coverage."
+          else
+            echo "::error::Maintenance tree is present but $marker is missing or not a regular file."
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        if: steps.probe.outputs.ready == 'true'
+        with:
+          python-version: '3.15'
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b  # v1.257.0
+        if: steps.probe.outputs.ready == 'true'
+        with:
+          ruby-version: '3.4'
+          bundler-cache: false
+      - name: Run synthetic maintenance coverage
+        if: steps.probe.outputs.ready == 'true'
+        id: coverage
+        env:
+          PYTHONPATH: scripts
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check 'coverage==7.10.7'
+          python3 -m coverage run --source=scripts \
+            -m unittest discover -s tests -p 'test_maintenance*.py'
+          python3 -m coverage xml -o coverage.xml
+          python3 -m coverage report --fail-under=80
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: steps.probe.outputs.ready == 'true' && steps.coverage.outcome == 'success'
+        with:
+          name: sonar-coverage-${{ github.run_id }}
+          path: coverage.xml
+          if-no-files-found: error
+          retention-days: 1
+      - name: Record coverage artifact name
+        id: name
+        if: >-
+          always() && steps.probe.outputs.ready == 'true' && steps.probe.outcome == 'success'
+        run: echo "artifact=sonar-coverage-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
   sonarqube:
     # Preserve the required gate for all repositories and merge groups. A failed
     # coverage job still calls the gate, which fails if its artifact is absent.
     if: ${{ always() && github.event.repository.private && github.repository != 'rckt-corp/terraform-infrastructure' }}
-    needs: [clirelay-coverage]
+    needs: [clirelay-coverage, apple-maintenance-coverage]
 
     uses: rckt-corp/.github/.github/workflows/sonar-analysis.yml@bc12dc1b7735f7bdc72c2265be3b2cf9dde134bb  # v1
     permissions:
@@ -51,5 +125,7 @@ jobs:
     with:
       artifact1: >-
         ${{ github.repository == 'rckt-corp/clirelay' && github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.full_name == github.repository && 'python-coverage' || '' }}
-      path1: coverage
+        github.event.pull_request.head.repo.full_name == github.repository && 'python-coverage' ||
+        (needs.apple-maintenance-coverage.result == 'failure' || needs.apple-maintenance-coverage.result == 'cancelled') && format('failed-apple-maintenance-{0}', github.run_id) ||
+        needs.apple-maintenance-coverage.outputs.artifact || '' }}
+      path1: ${{ github.repository == 'rckt-corp/clirelay' && 'coverage' || '.' }}
