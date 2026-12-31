@@ -1,7 +1,11 @@
 """Synthetic tests for `.github/workflows/require-sonar-pr.yml` coverage jobs."""
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -26,6 +30,31 @@ def job_block(text: str, name: str) -> str:
             break
         lines.append(line)
     return "\n".join(lines)
+
+
+def apple_probe_script(text: str) -> str:
+    block = job_block(text, "apple-maintenance-coverage")
+    anchor = block.split("id: probe", 1)[1]
+    body = anchor.split("run: |\n", 1)[1]
+    body = body.split("\n      - ", 1)[0]
+    return textwrap.dedent(body)
+
+
+def run_apple_probe(fixture: Path, text: str) -> tuple[int, str, str]:
+    output = fixture / "github_output"
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", apple_probe_script(text)],
+        cwd=fixture,
+        env={
+            **os.environ,
+            "PATH": "/usr/bin:/bin",
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        text=True,
+    )
+    written = output.read_text(encoding="utf-8") if output.exists() else ""
+    return result.returncode, written, result.stderr
 
 
 class RequireSonarPrWorkflowTest(unittest.TestCase):
@@ -73,12 +102,17 @@ class RequireSonarPrWorkflowTest(unittest.TestCase):
     def test_apple_maintenance_probe_and_coverage_command(self) -> None:
         block = job_block(self.text, "apple-maintenance-coverage")
         self.assertIn("scripts/maintenance_paths.py", block)
+        self.assertIn(SETUP_PYTHON, block)
         self.assertIn(RUBY, block)
+        self.assertNotIn("uvx", block)
         self.assertIn("coverage==7.10.7", block)
         self.assertIn("test_maintenance*.py", block)
         self.assertIn("--fail-under=80", block)
         self.assertIn("PYTHONPATH: scripts", block)
         self.assertIn(UPLOAD, block)
+        setup_idx = block.index(SETUP_PYTHON)
+        setup_section = block[setup_idx : setup_idx + 120]
+        self.assertIn("steps.probe.outputs.ready == 'true'", setup_section)
 
     def test_apple_upload_only_after_successful_coverage(self) -> None:
         block = job_block(self.text, "apple-maintenance-coverage")
@@ -99,10 +133,44 @@ class RequireSonarPrWorkflowTest(unittest.TestCase):
 
     def test_apple_absent_maintenance_skips_artifact_name(self) -> None:
         block = job_block(self.text, "apple-maintenance-coverage")
-        probe = block.split("Skip when maintenance tree is absent", 1)[1].split(RUBY, 1)[0]
+        probe = block.split("Skip when maintenance tree is absent", 1)[1].split(SETUP_PYTHON, 1)[0]
         self.assertIn('ready=false', probe)
+        self.assertIn("-L", probe)
         record = block.split("Record coverage artifact name", 1)[1]
         self.assertIn("steps.probe.outputs.ready == 'true'", record)
+
+    def test_apple_probe_skips_when_maintenance_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            (fixture / "scripts").mkdir()
+            (fixture / "tests").mkdir()
+            code, output, _stderr = run_apple_probe(fixture, self.text)
+            self.assertEqual(code, 0)
+            self.assertIn("ready=false", output)
+
+    def test_apple_probe_ready_when_marker_present(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            scripts = fixture / "scripts"
+            scripts.mkdir()
+            (fixture / "tests").mkdir()
+            (scripts / "maintenance_paths.py").write_text("# marker\n", encoding="utf-8")
+            code, output, _stderr = run_apple_probe(fixture, self.text)
+            self.assertEqual(code, 0)
+            self.assertIn("ready=true", output)
+
+    def test_apple_probe_fails_when_maintenance_present_without_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            scripts = fixture / "scripts"
+            tests = fixture / "tests"
+            scripts.mkdir()
+            tests.mkdir()
+            (scripts / "helper.py").write_text("x = 1\n", encoding="utf-8")
+            code, output, _stderr = run_apple_probe(fixture, self.text)
+            self.assertEqual(code, 1)
+            self.assertNotIn("ready=true", output)
+            self.assertNotIn("ready=false", output)
 
     def test_sonarqube_needs_both_coverage_jobs_and_always_runs(self) -> None:
         block = job_block(self.text, "sonarqube")
