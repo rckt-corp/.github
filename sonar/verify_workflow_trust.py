@@ -71,7 +71,7 @@ def verify_file(profile, sha, digest):
     source = workflow_bytes(profile, sha, workflow)
     if hashlib.sha256(source).hexdigest() != digest:
         raise ValueError(f"Workflow digest does not match {sha}:{workflow}")
-    jobs = set(re.findall(rb"(?m)^[ ]{2}([a-z][a-z0-9-]*):[ \t]*$", source.split(b"\njobs:\n", 1)[-1]))
+    jobs = set(re.findall(rb"(?m)^ {2}([a-z][a-z0-9-]*):[ \t]*$", source.split(b"\njobs:\n", 1)[-1]))
     if jobs != {job.encode() for job in expected_jobs}:
         raise ValueError(f"{sha}:{workflow} has the wrong jobs for {profile}")
 
