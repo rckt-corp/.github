@@ -1,0 +1,20 @@
+---
+name: Require SonarQube main health
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  sonarqube:
+    uses: rckt-corp/.github/.github/workflows/sonar-main-health.yml@28e6fc05c68311cf90878e02b746940f131d9a8d  # v1
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      id-token: write

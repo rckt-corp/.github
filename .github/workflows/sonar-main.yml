@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
       # The checkout of a pull request is a merge commit. Its first parent is the
       # base branch, so this lists what the pull request changes. An empty or
       # failed comparison counts as code.
@@ -30,6 +30,14 @@ jobs:
             code=false
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+      - name: Verify SonarQube workflow approvals
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- sonar/workflow-trust.json sonar/verify_workflow_trust.py; then
+            exit 0
+          fi
+          python3 -I sonar/verify_workflow_trust.py
       - name: Measure quality tool coverage
         if: steps.changes.outputs.code == 'true'
         run: |
