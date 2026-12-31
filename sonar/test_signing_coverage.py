@@ -122,10 +122,31 @@ class RequireSonarPrWorkflowTest(unittest.TestCase):
         self.assertNotIn("needs.apple-maintenance-coverage.result", sonar_if)
         self.assertNotIn("optional: true", block)
 
+    def test_artifact1_requires_missing_name_when_apple_coverage_job_fails(self) -> None:
+        """Checkout or probe failure must not yield an empty artifact1 on apple-signing PRs."""
+        block = job_block(self.text, "sonarqube")
+        artifact = re.search(r"artifact1: >-\n(?:        .+\n)+", block).group(0)
+        self.assertIn("needs.apple-maintenance-coverage.result == 'failure'", artifact)
+        self.assertIn("needs.apple-maintenance-coverage.result == 'cancelled'", artifact)
+        self.assertIn("format('failed-apple-maintenance-{0}', github.run_id)", artifact)
+        clirelay_end = artifact.index("'python-coverage'")
+        outputs_idx = artifact.index("needs.apple-maintenance-coverage.outputs.artifact")
+        failure_idx = artifact.index("failed-apple-maintenance")
+        self.assertLess(clirelay_end, failure_idx)
+        self.assertLess(failure_idx, outputs_idx)
+
     def test_merge_group_and_other_repos_keep_optional_empty_artifact(self) -> None:
         block = job_block(self.text, "sonarqube")
         artifact = re.search(r"artifact1: >-\n(?:        .+\n)+", block).group(0)
         self.assertIn("|| '' }}", artifact)
+
+    def test_path1_unchanged_except_clirelay_coverage_subdirectory(self) -> None:
+        block = job_block(self.text, "sonarqube")
+        self.assertEqual(
+            block.count("path1: ${{ github.repository == 'rckt-corp/clirelay' && 'coverage' || '.' }}"),
+            1,
+        )
+        self.assertNotIn("apple-signing", block.split("path1:", 1)[1])
 
 
 if __name__ == "__main__":

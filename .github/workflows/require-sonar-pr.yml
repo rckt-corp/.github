@@ -110,5 +110,6 @@ jobs:
       artifact1: >-
         ${{ github.repository == 'rckt-corp/clirelay' && github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository && 'python-coverage' ||
+        (needs.apple-maintenance-coverage.result == 'failure' || needs.apple-maintenance-coverage.result == 'cancelled') && format('failed-apple-maintenance-{0}', github.run_id) ||
         needs.apple-maintenance-coverage.outputs.artifact || '' }}
       path1: ${{ github.repository == 'rckt-corp/clirelay' && 'coverage' || '.' }}
