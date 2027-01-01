@@ -93,6 +93,10 @@ class RequireSonarPrWorkflowTest(unittest.TestCase):
         self.assertIn("--test-coverage-include='mac-billing/extension/*.js'", coverage)
         self.assertIn("--test-reporter=lcov --test-reporter-destination=lcov.info", coverage)
         self.assertIn("--test mac-billing/test_extension.cjs", coverage)
+        self.assertIn("coverage run --append -m unittest discover -s deploy/puddles/clirelay/agy-acp-adapter", block)
+        for source in ("server.mjs", "worker.mjs"):
+            self.assertIn(f"--test-coverage-include='deploy/puddles/clirelay/composer-adapter/{source}'", coverage)
+        self.assertIn("deploy/puddles/clirelay/composer-adapter/*.test.mjs", coverage)
         self.assertIn("test -s lcov.info", coverage)
         self.assertIn("test -s coverage.xml", block)
         self.assertIn("path: |\n            coverage.xml\n            lcov.info", block)
