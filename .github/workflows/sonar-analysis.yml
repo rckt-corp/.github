@@ -513,6 +513,33 @@ jobs:
                 "-Dsonar.pullrequest.branch=$PR_BRANCH" "-Dsonar.pullrequest.base=$PR_BASE"
                 -Dsonar.scm.exclusions.disabled=true
                 -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=900)
+          temurin_runtime() {
+            # Fetch the same runtime SonarQube advertises from the upstream release CDN.
+            # A different runtime version or a failed download uses scanner provisioning.
+            local arch release_arch archive digest runtime
+            arch=$(uname -m) || return 1
+            case "$arch" in
+              x86_64) release_arch=x64 ;;
+              aarch64) release_arch=aarch64 ;;
+              *) return 1 ;;
+            esac
+            archive="OpenJDK21U-jre_${release_arch}_linux_hotspot_21.0.13.1_2.tar.gz"
+            digest=$(curl -fsS --max-time 3 -H @- \
+              "$SONAR_HOST_URL/api/v2/analysis/jres?os=linux&arch=$arch" \
+              <<<"Authorization: Bearer $sonar_token" \
+              | jq -er --arg archive "$archive" '.[] | select(.filename == $archive).sha256') || return 1
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+            curl -fsSL --max-time 8 -o "$work/$archive" \
+              "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/$archive" || return 1
+            printf '%s  %s\n' "$digest" "$work/$archive" | sha256sum --check --status || return 1
+            runtime="$work/jre"
+            mkdir "$runtime" && tar -xzf "$work/$archive" -C "$runtime" --strip-components=1 || return 1
+            test -x "$runtime/bin/java" || return 1
+            printf '%s\n' "$runtime/bin/java"
+          }
+          if [[ "$GITHUB_REPOSITORY" == rckt-corp/senno ]] && java=$(temurin_runtime); then
+            args+=(-Dsonar.scanner.skipJreProvisioning=true "-Dsonar.scanner.javaExePath=$java")
+          fi
           # `node` is a mise shim on our runners. In the checkout it reads the pull
           # request's mise config, whose hooks run commands. Never trust that file:
           # ask for the real binary from outside the checkout and name it instead.
