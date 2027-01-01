@@ -34,6 +34,7 @@ jobs:
           python3 -m pip install --disable-pip-version-check 'coverage==7.13.1' 'pyyaml==6.0.4'
           python3 -m coverage run -m unittest discover -s deploy/puddles/clirelay/usage-exporter
           python3 -m coverage run --append -m unittest discover -s deploy/puddles/clirelay/tools
+          python3 -m coverage run --append -m unittest discover -s deploy/puddles/clirelay/agy-acp-adapter
           python3 -m coverage xml -o coverage.xml
           test -s coverage.xml
       - name: Run billing extension coverage
@@ -41,8 +42,10 @@ jobs:
         run: |
           node --experimental-test-coverage \
             --test-coverage-include='mac-billing/extension/*.js' \
+            --test-coverage-include='deploy/puddles/clirelay/composer-adapter/server.mjs' \
+            --test-coverage-include='deploy/puddles/clirelay/composer-adapter/worker.mjs' \
             --test-reporter=lcov --test-reporter-destination=lcov.info \
-            --test mac-billing/test_extension.cjs
+            --test mac-billing/test_extension.cjs deploy/puddles/clirelay/composer-adapter/*.test.mjs
           test -s lcov.info
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
