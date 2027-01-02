@@ -288,7 +288,11 @@ jobs:
     # cancellation, and a skipped required check passes. A cancelled run fails
     # in the first step instead.
     if: ${{ always() && github.repository_owner_id == '166522482' && (github.event_name == 'merge_group' || github.event_name == 'pull_request') }}
-    runs-on: ${{ github.event.repository.private && 'muppita-arc-lite' || 'ubuntu-24.04' }}
+    # Senno's changed-file scan fits the short pool and otherwise queues behind full suites.
+    runs-on: >-
+      ${{ github.event.repository.private &&
+      (github.repository == 'rckt-corp/senno' && 'muppita-arc-small' || 'muppita-arc-lite') ||
+      'ubuntu-24.04' }}
     timeout-minutes: 35
     env:
       # Tools on PATH are mise shims on our runners, and with CI set mise trusts
